@@ -39,7 +39,13 @@ import {
 import SignatureCanvas from 'react-signature-canvas';
 import { motion, AnimatePresence } from 'motion/react';
 import jsPDF from 'jspdf';
-import { auth, db, googleProvider } from './firebase';
+import {
+  auth,
+  googleProvider,
+  fetchCompanyTimesheetsFromCloud,
+  scheduleTimesheetCloudSync,
+  markTimesheetSyncedHash,
+} from './firebase';
 import {
   signInWithPopup,
   signOut,
@@ -48,15 +54,6 @@ import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword
 } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  setDoc,
-  getDocs,
-  serverTimestamp,
-  query,
-  where
-} from 'firebase/firestore';
 import AuthScreen from './components/AuthScreen';
 import PunchClockScreen from './components/PunchClockScreen';
 import MyHoursScreen from './components/MyHoursScreen';
@@ -520,27 +517,34 @@ function LandingTimesheet({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Sync auth state
+  const hasHydratedCloudHashRef = useRef<string | null>(null);
+
+  // Sync auth state with exponential backoff & bandwidth protection
   useEffect(() => {
+    let active = true;
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      if (!active) return;
       setUser(currentUser);
       if (currentUser) {
-        const q = query(collection(db, 'users', currentUser.uid, 'timesheets'), where('companyName', '==', companyName));
-        getDocs(q).then((querySnapshot) => {
-          const history: Record<string, any> = {};
-          querySnapshot.forEach((docSnap) => {
-            const data = docSnap.data();
-            if (data.data) {
-              history[data.weekOf || data.periodStart] = JSON.parse(data.data);
-            }
-          });
+        fetchCompanyTimesheetsFromCloud(currentUser.uid, companyName).then((cloudHistory) => {
+          if (!active || !cloudHistory) return;
           const historyKey = `${HISTORY_STORAGE_KEY_PREFIX}${companyName}`;
-          localStorage.setItem(historyKey, JSON.stringify(history));
-          setHistoryData(history);
-        }).catch(e => console.error('Error fetching timesheets from Firestore:', e));
+          try {
+            const localRaw = localStorage.getItem(historyKey);
+            const localHist = localRaw ? JSON.parse(localRaw) : {};
+            const merged = { ...cloudHistory, ...localHist };
+            localStorage.setItem(historyKey, JSON.stringify(merged));
+            setHistoryData(merged);
+          } catch {
+            setHistoryData(cloudHistory);
+          }
+        });
       }
     });
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [companyName]);
 
   // Check whether a record qualifies for the automated 30-minute unpaid lunch deduction (> 6 consecutive hours without a logged lunch break)
@@ -646,7 +650,7 @@ function LandingTimesheet({
     setTotalHours(sum > 0 ? sum.toFixed(2) : '');
   }, [records, calculateRowHours]);
 
-  // Auto-save to localStorage on every change
+  // Auto-save to localStorage on every change + debounced/rate-limited Cloud Sync
   useEffect(() => {
     const dataToSave = {
       companyName,
@@ -678,15 +682,19 @@ function LandingTimesheet({
         localStorage.setItem(historyKey, JSON.stringify(hist));
 
         if (user) {
-          const timesheetRef = doc(db, 'users', user.uid, 'timesheets', `${companyName}_${periodStart}`);
-          setDoc(timesheetRef, {
-            userId: user.uid,
-            companyName,
-            weekOf: periodStart,
-            periodStart,
-            data: JSON.stringify(hist[periodStart]),
-            updatedAt: serverTimestamp()
-          }).catch(e => console.error('Failed to sync to Firestore', e));
+          const docKey = `${user.uid}_${companyName}_${periodStart}`;
+          // On initial user/period hydration, baseline the current state hash to avoid an immediate redundant write
+          if (hasHydratedCloudHashRef.current !== docKey) {
+            hasHydratedCloudHashRef.current = docKey;
+            markTimesheetSyncedHash(user.uid, `${companyName}_${periodStart}`, hist[periodStart]);
+          } else {
+            scheduleTimesheetCloudSync({
+              uid: user.uid,
+              companyName,
+              periodStart,
+              payload: hist[periodStart],
+            });
+          }
         }
       } catch (e) {
         console.error('Failed to save to history', e);
@@ -740,7 +748,9 @@ function LandingTimesheet({
 
   const handleRecordChange = (index: number, field: keyof DailyRecord, value: string) => {
     const updated = [...records];
-    updated[index] = { ...updated[index], [field]: value };
+    const nextRec = { ...updated[index], [field]: value };
+    nextRec.totalHours = calculateRowHours(nextRec);
+    updated[index] = nextRec;
     setRecords(updated);
   };
 
@@ -839,13 +849,14 @@ function LandingTimesheet({
         updatedRecord.timeOut = currentTime;
       }
 
+      updatedRecord.totalHours = calculateRowHours(updatedRecord);
       newRecords[idx] = updatedRecord;
       return newRecords;
     });
 
     // Make sure today's card is open
     setExpandedDays(prev => (prev.includes(idx) ? prev : [...prev, idx]));
-  }, [todayRecordIndex]);
+  }, [todayRecordIndex, calculateRowHours]);
 
   // PWA Shift Alerts (Clock In, Lunch In, Lunch Out, Clock Out)
   const [activeShiftAlert, setActiveShiftAlert] = useState<{
