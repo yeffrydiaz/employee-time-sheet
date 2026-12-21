@@ -58,13 +58,25 @@ import AuthScreen from './components/AuthScreen';
 import PunchClockScreen from './components/PunchClockScreen';
 import MyHoursScreen from './components/MyHoursScreen';
 import AdminConsole from './components/AdminConsole';
+import AccountSettingsScreen from './components/AccountSettingsScreen';
+import ErrorBoundary from './components/ErrorBoundary';
+import { MigrationModal } from './components/SyncStatusBanner';
 import {
   DEFAULT_COMPANY_FALLBACK,
   getCurrentSessionUser,
+  getLocalLegacyDataSummary,
   loadCompanyFromIndexedDB,
   persistActiveCompany,
   resolveActiveCompanyNameFromUrlOrStorage,
+  type LocalLegacyDataSummary,
 } from './services/dataStore';
+import {
+  type CloudAuthState,
+  getCloudAuthState,
+  hasSeenMigrationPrompt,
+  initCloudAuthListener,
+  subscribeCloudAuthState,
+} from './services/cloudStore';
 import { AppUser, Company } from './types/timeclock';
 import { generateVectorTimesheetPDF, triggerPrintAndDownloadPDF } from './services/pdfExport';
 
@@ -808,17 +820,21 @@ function LandingTimesheet({
     setExpandedDays([]);
   };
 
-  const jumpToToday = () => {
-    if (todayRecordIndex >= 0) {
-      if (!expandedDays.includes(todayRecordIndex)) {
-        setExpandedDays(prev => [...prev, todayRecordIndex]);
-      }
+  const jumpToDay = (index: number) => {
+    if (index >= 0 && index < records.length) {
+      setExpandedDays(prev => (prev.includes(index) ? prev : [...prev, index]));
       setTimeout(() => {
-        const el = dayCardRefs.current[todayRecordIndex];
+        const el = dayCardRefs.current[index];
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
       }, 50);
+    }
+  };
+
+  const jumpToToday = () => {
+    if (todayRecordIndex >= 0) {
+      jumpToDay(todayRecordIndex);
     }
   };
 
@@ -1433,7 +1449,7 @@ function LandingTimesheet({
         setSentLogs(prev => [...prev, { date: new Date().toISOString(), recipient: recipientEmail }]);
       } catch (err) {
         console.error('Error sending timesheet email:', err);
-        alert('There was an error generating the PDF for email.');
+        showNotice('error', 'There was an error generating the PDF for email.');
       } finally {
         setIsSending(false);
       }
@@ -1692,7 +1708,7 @@ function LandingTimesheet({
   }, [historyData, historySearchTerm, shiftSettings.period]);
 
   return (
-    <main className="min-h-screen bg-gray-50 dark:bg-[#0b0f19] text-gray-900 dark:text-gray-100 py-3 sm:py-6 px-2.5 sm:px-5 lg:px-8 pb-28 md:pb-12 print:bg-white pdf:bg-white print:p-0 pdf:p-0">
+    <main className="app-canvas-bg min-h-screen text-slate-900 dark:text-slate-100 py-3 sm:py-6 px-2.5 sm:px-5 lg:px-8 pb-24 md:pb-12 print:bg-white pdf:bg-white print:p-0 pdf:p-0">
       <div id="timesheet-content" className="max-w-7xl print:max-w-full pdf:max-w-full mx-auto space-y-4 sm:space-y-6">
 
         {/* PWA Shift Alert Banner (Clock In / Lunch In / Lunch Out / Clock Out) */}
@@ -1962,15 +1978,83 @@ function LandingTimesheet({
             MAIN TIMESHEET FORM CARD
             - Solid white card, rounded-2xl, soft shadow.
             ========================================================================= */}
-        <div className="bg-white dark:bg-slate-900 shadow-sm rounded-2xl p-4 sm:p-6 lg:p-8 border border-gray-200/80 dark:border-slate-800 print:shadow-none pdf:shadow-none print:border-none pdf:border-none print:p-0 pdf:p-0">
+        <div className="bg-white dark:bg-slate-900 shadow-xs rounded-2xl p-4 sm:p-6 lg:p-8 border border-slate-200/80 dark:border-slate-800 print:shadow-none pdf:shadow-none print:border-none pdf:border-none print:p-0 pdf:p-0">
           
+          {/* Workspace Quick-Switch Strip (Hidden on Print/PDF) */}
+          <div className="mb-5 pb-4 border-b border-slate-100 dark:border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 print:hidden pdf:hidden">
+            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                {businessSession?.user
+                  ? `${businessSession.user.fullName} · ${businessSession.user.role}`
+                  : 'Instant Web Sheet'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {businessSession?.user
+                  ? `${businessSession.company.name} workspace connected`
+                  : 'Works offline immediately · Sign in for team punch clock & approvals'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={openHistory}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <History className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                <span>Saved History</span>
+              </button>
+
+              {businessSession?.user ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('/clock')}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Clock className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>Punch Clock</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onNavigate(
+                        businessSession.user.role === 'Admin' || businessSession.user.role === 'Manager'
+                          ? '/admin'
+                          : '/my-hours'
+                      )
+                    }
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200/80 dark:border-indigo-800/70 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <span>
+                      {businessSession.user.role === 'Admin' || businessSession.user.role === 'Manager'
+                        ? 'Admin Console'
+                        : 'My Hours Portal'}
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenBusinessLogin}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200/80 dark:border-indigo-800/70 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <User className="w-3.5 h-3.5" />
+                  <span>Business Portal</span>
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Company Title (Print & Desktop) */}
           <div className="text-center mb-6 sm:mb-8">
-            <h2 className="text-2xl sm:text-3xl font-extrabold text-gray-900 dark:text-white tracking-tight">
+            <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight text-balance">
               {companyName}
             </h2>
-            <p className="text-sm font-medium text-gray-500 dark:text-slate-400 mt-1 uppercase tracking-wider">
-              Employee Time Sheet • {shiftSettings.period} Period
+            <p className="text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400 mt-1">
+              Employee Time Sheet · {shiftSettings.period} Period · {periodRangeLabel}
             </p>
 
             {/* Quick Clock Actions */}
@@ -1992,37 +2076,37 @@ function LandingTimesheet({
                     {canClockIn && (
                       <button
                         onClick={() => handleTimeAction('clockIn')}
-                        className="min-h-[44px] px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-bold shadow-sm transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-indigo-500"
+                        className="min-h-[44px] px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-bold shadow-xs transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-indigo-500 whitespace-nowrap shrink-0"
                       >
                         <LogIn className="w-4 h-4 text-emerald-300" />
-                        Clock In (Now)
+                        <span>Clock In (Now)</span>
                       </button>
                     )}
                     {canStartLunch && (
                       <button
                         onClick={() => handleTimeAction('startLunch')}
-                        className="min-h-[44px] px-5 py-2.5 bg-[#FEF9C3] hover:bg-yellow-200 text-amber-900 border border-amber-300 rounded-xl text-sm font-bold shadow-sm transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-amber-500"
+                        className="min-h-[44px] px-5 py-2.5 bg-[#FEF9C3] hover:bg-yellow-200 text-amber-900 border border-amber-300 rounded-xl text-sm font-bold shadow-xs transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-amber-500 whitespace-nowrap shrink-0"
                       >
                         <Utensils className="w-4 h-4 text-amber-700" />
-                        Start Lunch
+                        <span>Start Lunch</span>
                       </button>
                     )}
                     {canEndLunch && (
                       <button
                         onClick={() => handleTimeAction('endLunch')}
-                        className="min-h-[44px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-sm transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-emerald-500"
+                        className="min-h-[44px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-xs transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-emerald-500 whitespace-nowrap shrink-0"
                       >
                         <Utensils className="w-4 h-4 text-emerald-200" />
-                        End Lunch
+                        <span>End Lunch</span>
                       </button>
                     )}
                     {canClockOut && (
                       <button
                         onClick={() => handleTimeAction('clockOut')}
-                        className="min-h-[44px] px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-bold shadow-sm transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-rose-500"
+                        className="min-h-[44px] px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-bold shadow-xs transition-all active:scale-95 flex items-center gap-2 focus:ring-2 focus:ring-rose-500 whitespace-nowrap shrink-0"
                       >
                         <LogOut className="w-4 h-4 text-rose-200" />
-                        Clock Out
+                        <span>Clock Out</span>
                       </button>
                     )}
                   </>
@@ -2032,10 +2116,10 @@ function LandingTimesheet({
           </div>
 
           {/* Employee Info Header: Name, CC Email, Period Starting & Full Range */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6 mb-6 sm:mb-8 pb-6 border-b border-gray-200/80 dark:border-slate-800">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6 mb-6 sm:mb-8 pb-6 border-b border-slate-200/80 dark:border-slate-800">
             {/* Name */}
-            <div className="space-y-1">
-              <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
                 Employee Name
               </label>
               <input
@@ -2043,13 +2127,13 @@ function LandingTimesheet({
                 value={name}
                 onChange={handleNameChange}
                 placeholder="Full Name"
-                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold text-gray-900 dark:text-white bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 print:border-none print:p-0 print:text-lg"
+                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold text-slate-900 dark:text-white bg-slate-50/60 dark:bg-slate-800/80 focus:bg-white dark:focus:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 transition-colors print:border-none print:p-0 print:text-lg"
               />
             </div>
 
             {/* Email for CC */}
-            <div className="space-y-1">
-              <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
                 Your Email (for CC)
               </label>
               <input
@@ -2058,17 +2142,17 @@ function LandingTimesheet({
                 onChange={e => setEmployeeEmail(e.target.value)}
                 disabled={!!user}
                 placeholder="you@example.com"
-                className="w-full min-h-[44px] px-3.5 py-2 text-base font-medium text-gray-900 dark:text-white bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 disabled:opacity-75 print:border-none print:p-0"
+                className="w-full min-h-[44px] px-3.5 py-2 text-base font-medium text-slate-900 dark:text-white bg-slate-50/60 dark:bg-slate-800/80 focus:bg-white dark:focus:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 disabled:opacity-75 transition-colors print:border-none print:p-0"
               />
             </div>
 
             {/* Period Starting date & Full Range */}
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
                   Period Starting
                 </label>
-                <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                <span className="text-xs font-semibold font-mono tabular-nums text-indigo-600 dark:text-indigo-400">
                   {periodRangeLabel}
                 </span>
               </div>
@@ -2076,7 +2160,7 @@ function LandingTimesheet({
                 type="date"
                 value={periodStart}
                 onChange={handlePeriodStartChange}
-                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold text-gray-900 dark:text-white bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 print:border-none print:p-0"
+                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white bg-slate-50/60 dark:bg-slate-800/80 focus:bg-white dark:focus:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 transition-colors print:border-none print:p-0"
               />
             </div>
           </div>
@@ -2084,33 +2168,33 @@ function LandingTimesheet({
           {/* =========================================================================
               VISUAL 40-HOUR WEEKLY TARGET PROGRESS BAR (MAIN TIMESHEET VIEW)
               ========================================================================= */}
-          <div className="mb-6 sm:mb-8 p-4 sm:p-5 rounded-2xl bg-gray-50/90 dark:bg-slate-800/70 border border-gray-200/90 dark:border-slate-700/80 print:hidden pdf:hidden">
+          <div className="mb-6 sm:mb-8 pb-6 border-b border-slate-200/80 dark:border-slate-800 print:hidden pdf:hidden">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2.5">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs sm:text-sm font-extrabold uppercase tracking-wider text-gray-800 dark:text-slate-100 flex items-center gap-1.5">
-                  <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                  <span>40-Hour Weekly Target Progress</span>
+              <div className="flex items-center gap-2 flex-wrap text-xs sm:text-sm">
+                <span className="font-bold text-slate-900 dark:text-slate-100">
+                  40-Hour Weekly Target
                 </span>
+                <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
                 {isOvertimePeriod ? (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-extrabold bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800">
-                    <AlertTriangle className="w-3 h-3 text-rose-600 dark:text-rose-400" />
-                    <span>+{overtimePeriodHours.toFixed(2)} hrs over 40h target</span>
+                  <span className="inline-flex items-center gap-1 font-bold text-rose-600 dark:text-rose-400">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>+{overtimePeriodHours.toFixed(2)} hrs overtime</span>
                   </span>
                 ) : numericTotalHours >= 40 ? (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-extrabold bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800">
-                    <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                    <span>40h Target Reached!</span>
+                  <span className="inline-flex items-center gap-1 font-bold text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>40h target reached</span>
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/70">
-                    <span>{remainingToTargetHours.toFixed(2)} hrs remaining to 40h</span>
+                  <span className="font-medium text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    {remainingToTargetHours.toFixed(2)} hrs remaining
                   </span>
                 )}
               </div>
 
               <div className="flex items-baseline gap-1.5 self-start sm:self-auto">
                 <span
-                  className={`text-lg sm:text-xl font-black font-mono tabular-nums ${
+                  className={`text-lg sm:text-xl font-extrabold font-mono tabular-nums ${
                     isOvertimePeriod
                       ? 'text-rose-600 dark:text-rose-400'
                       : numericTotalHours >= 40
@@ -2120,7 +2204,7 @@ function LandingTimesheet({
                 >
                   {numericTotalHours.toFixed(2)}
                 </span>
-                <span className="text-xs sm:text-sm font-bold text-gray-500 dark:text-slate-400 font-mono">
+                <span className="text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                   / 40.00 hrs ({Math.round(targetProgressPercent)}%)
                 </span>
               </div>
@@ -2128,65 +2212,62 @@ function LandingTimesheet({
 
             {/* Progress Track with 10h / 20h / 30h / 40h Milestone Ticks */}
             <div
-              className="relative w-full h-3.5 sm:h-4 bg-gray-200/90 dark:bg-slate-700 rounded-full overflow-hidden shadow-inner"
+              className="relative w-full h-3 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden"
               role="progressbar"
               aria-valuenow={Math.min(40, numericTotalHours)}
               aria-valuemin={0}
               aria-valuemax={40}
               aria-label="Progress toward 40-hour weekly target"
             >
-              {/* Milestone dividers at 25% (10h), 50% (20h), 75% (30h) */}
               <div className="absolute inset-0 grid grid-cols-4 pointer-events-none z-10">
-                <div className="border-r border-white/50 dark:border-slate-900/40" />
-                <div className="border-r border-white/50 dark:border-slate-900/40" />
-                <div className="border-r border-white/50 dark:border-slate-900/40" />
+                <div className="border-r border-white/70 dark:border-slate-900/60" />
+                <div className="border-r border-white/70 dark:border-slate-900/60" />
+                <div className="border-r border-white/70 dark:border-slate-900/60" />
                 <div />
               </div>
 
               <div
-                className={`h-full rounded-full transition-all duration-500 ease-out ${
+                className={`h-full rounded-full transition-all duration-300 ease-out ${
                   isOvertimePeriod
-                    ? 'bg-gradient-to-r from-indigo-600 via-amber-500 to-rose-600'
+                    ? 'bg-rose-600'
                     : numericTotalHours >= 40
                       ? 'bg-emerald-600'
-                      : numericTotalHours >= 32
-                        ? 'bg-gradient-to-r from-indigo-600 to-emerald-500'
-                        : 'bg-indigo-600'
+                      : 'bg-indigo-600'
                 }`}
                 style={{ width: `${targetProgressPercent}%` }}
               />
             </div>
 
             {/* Scale Labels under Progress Bar */}
-            <div className="flex items-center justify-between text-[10px] font-bold font-mono text-gray-400 dark:text-slate-500 mt-1 px-0.5">
+            <div className="flex items-center justify-between text-[11px] font-medium font-mono tabular-nums text-slate-400 dark:text-slate-500 mt-1.5 px-0.5">
               <span>0h</span>
               <span>10h</span>
               <span>20h</span>
               <span>30h</span>
-              <span className={isOvertimePeriod ? 'text-rose-600 dark:text-rose-400 font-extrabold' : 'text-gray-600 dark:text-slate-300'}>
+              <span className={isOvertimePeriod ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-slate-600 dark:text-slate-300'}>
                 40h Target
               </span>
             </div>
 
-            {/* If Bi-weekly (14 days), show Week 1 and Week 2 individual 40-hr progress bars */}
+            {/* If Bi-weekly (14 days), show Week 1 and Week 2 individual 40-hr progress bars separated cleanly */}
             {weekBreakdown.week2Hours !== null && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-3 pt-3 border-t border-gray-200/80 dark:border-slate-700/70">
-                <div className="bg-white dark:bg-slate-900/80 px-3 py-2 rounded-xl border border-gray-200/80 dark:border-slate-700/70">
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="font-bold text-gray-600 dark:text-slate-300">Week 1 (Days 1–7)</span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6 mt-4 pt-4 border-t border-slate-100 dark:border-slate-800/80">
+                <div>
+                  <div className="flex items-center justify-between text-xs mb-1.5">
+                    <span className="font-semibold text-slate-600 dark:text-slate-400">Week 1 · Days 1–7</span>
                     <span
-                      className={`font-mono font-black ${
+                      className={`font-mono tabular-nums font-bold ${
                         weekBreakdown.week1Hours > 40
                           ? 'text-rose-600 dark:text-rose-400'
                           : weekBreakdown.week1Hours === 40
                             ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-gray-900 dark:text-white'
+                            : 'text-slate-900 dark:text-white'
                       }`}
                     >
                       {weekBreakdown.week1Hours.toFixed(2)} / 40.00 hrs
                     </span>
                   </div>
-                  <div className="w-full h-2 bg-gray-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                  <div className="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
                         weekBreakdown.week1Hours > 40
@@ -2200,22 +2281,22 @@ function LandingTimesheet({
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-slate-900/80 px-3 py-2 rounded-xl border border-gray-200/80 dark:border-slate-700/70">
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="font-bold text-gray-600 dark:text-slate-300">Week 2 (Days 8–14)</span>
+                <div>
+                  <div className="flex items-center justify-between text-xs mb-1.5">
+                    <span className="font-semibold text-slate-600 dark:text-slate-400">Week 2 · Days 8–14</span>
                     <span
-                      className={`font-mono font-black ${
+                      className={`font-mono tabular-nums font-bold ${
                         weekBreakdown.week2Hours > 40
                           ? 'text-rose-600 dark:text-rose-400'
                           : weekBreakdown.week2Hours === 40
                             ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-gray-900 dark:text-white'
+                            : 'text-slate-900 dark:text-white'
                       }`}
                     >
                       {weekBreakdown.week2Hours.toFixed(2)} / 40.00 hrs
                     </span>
                   </div>
-                  <div className="w-full h-2 bg-gray-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                  <div className="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
                         weekBreakdown.week2Hours > 40
@@ -2234,92 +2315,117 @@ function LandingTimesheet({
 
           {/* =========================================================================
               MOBILE ACCORDION VIEW (<768px, md breakpoint)
-              - 14 stacked day cards
-              - Collapsible accordion. Past/future days collapsed by default.
-              - Today expanded + highlighted with indigo border + TODAY badge.
-              - "Jump to Today" button + sticky mini-summary: "Total Hours: X" + "X of 14 days filled".
-              - 1-line empty-state guide on fresh sheet.
-              - STRICT COLORS:
-                * TIME IN / OUT: #FFFFFF pure white, large bold black numbers, green/red icons.
-                * LUNCH START / END: #FEF9C3 light yellow ONLY + fork/knife icon.
-                * TOTAL HRS, DATE, NOTES: #FFFFFF pure white.
               ========================================================================= */}
           <div className="block md:hidden print:hidden pdf:hidden mb-8">
             
-            {/* Mobile Top Bar: Mini Summary + Jump to Today + Expand/Collapse All */}
-            <div className="sticky top-2 z-20 mb-3 bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-gray-200 dark:border-slate-800 shadow-sm flex items-center justify-between gap-2">
-              <div className="text-xs font-bold text-gray-700 dark:text-slate-300 flex items-center flex-wrap gap-1">
+            {/* Mobile Top Controls: Summary + Jump to Today + Expand/Collapse All */}
+            <div className="mb-3 flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-400 flex items-center flex-wrap gap-1.5">
                 <span>
-                  Total:{' '}
+                  Total{' '}
                   <strong
-                    className={`font-black ${
+                    className={`font-mono tabular-nums font-extrabold ${
                       isOvertimePeriod
                         ? 'text-rose-600 dark:text-rose-400'
                         : 'text-indigo-600 dark:text-indigo-400'
                     }`}
                   >
-                    {totalHours || '0.00'}
-                  </strong>{' '}
-                  hrs
+                    {totalHours || '0.00'}h
+                  </strong>
                 </span>
                 {isOvertimePeriod && (
-                  <span
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800 text-[10px] font-extrabold uppercase tracking-tight"
-                    title={`${overtimePeriodHours.toFixed(2)} hours over 40 in this period`}
-                  >
-                    <AlertTriangle className="w-3 h-3 text-rose-600 dark:text-rose-400 shrink-0" />
-                    <span>+{overtimePeriodHours.toFixed(2)} OT</span>
-                  </span>
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-rose-600 dark:text-rose-400 font-mono tabular-nums font-bold">
+                      +{overtimePeriodHours.toFixed(2)} OT
+                    </span>
+                  </>
                 )}
                 {isAllowedBusinessPayUser && parsedHourlyWage > 0 && (
-                  <span
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 text-[10px] font-extrabold tracking-tight"
-                    title={`Gross Pay based on ${(totalHours || '0.00')} hrs × ${currencySymbol}${parsedHourlyWage.toFixed(2)}/hr`}
-                  >
-                    <span>
-                      Gross: {currencySymbol}
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-700 dark:text-emerald-400 font-mono tabular-nums font-bold">
+                      {currencySymbol}
                       {grossPayTotal.toLocaleString('en-US', {
                         minimumFractionDigits: 2,
                         maximumFractionDigits: 2,
                       })}
                     </span>
-                  </span>
+                  </>
                 )}
-                <span className="mx-1 opacity-40">•</span>
-                <span className="text-gray-500 dark:text-slate-400">{filledDaysCount} of {records.length} filled</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{filledDaysCount}/{records.length} days</span>
               </div>
 
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={jumpToToday}
-                  className="min-h-[38px] px-2.5 py-1 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-900/30 rounded-lg border border-indigo-200 dark:border-indigo-800 flex items-center gap-1 active:scale-95"
-                >
-                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>Today</span>
-                </button>
+                {todayRecordIndex >= 0 && (
+                  <button
+                    type="button"
+                    onClick={jumpToToday}
+                    className="min-h-[44px] px-3 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-900/40 rounded-xl border border-indigo-200/80 dark:border-indigo-800 flex items-center gap-1.5 active:scale-95 whitespace-nowrap shrink-0"
+                  >
+                    <Calendar className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>Today</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     if (expandedDays.length === records.length) collapseAllDays();
                     else expandAllDays();
                   }}
-                  className="min-h-[38px] px-2.5 py-1 text-xs font-semibold text-gray-600 dark:text-slate-300 bg-gray-100 dark:bg-slate-800 rounded-lg active:scale-95"
+                  className="min-h-[44px] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-xl active:scale-95 whitespace-nowrap shrink-0"
                 >
-                  {expandedDays.length === records.length ? 'Collapse' : 'Expand All'}
+                  {expandedDays.length === records.length ? 'Collapse All' : 'Expand All'}
                 </button>
               </div>
             </div>
 
+            {/* Mobile Horizontal Date Scroller (Thumb-friendly Day Jump Carousel) */}
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-3 mb-2 -mx-1 px-1"
+              aria-label="Jump to day in pay period"
+            >
+              {records.map((rec, idx) => {
+                const isToday = rec.date === todayDateStr;
+                const isOpen = expandedDays.includes(idx);
+                const hasHours = Boolean(rec.totalHours && parseFloat(rec.totalHours) > 0);
+                const { dayNum } = getSmartDateParts(rec.date);
+                return (
+                  <button
+                    key={`scroller-${rec.date}-${idx}`}
+                    type="button"
+                    onClick={() => jumpToDay(idx)}
+                    className={`min-w-[50px] min-h-[54px] px-2.5 py-1.5 rounded-xl flex flex-col items-center justify-center shrink-0 transition-all active:scale-95 border ${
+                      isToday
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                        : isOpen
+                          ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                          : hasHours
+                            ? 'bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
+                            : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-400 border-slate-200/80 dark:border-slate-700/80'
+                    }`}
+                  >
+                    <span className="text-[10px] font-semibold opacity-80 leading-none">
+                      {rec.day.slice(0, 3)}
+                    </span>
+                    <span className="text-sm font-extrabold font-mono tabular-nums mt-1 leading-none">
+                      {dayNum || idx + 1}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
             {/* Empty state guide */}
             {filledDaysCount === 0 && (
-              <div className="p-3 mb-3 bg-indigo-50/80 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50 rounded-xl text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2">
-                <span className="text-base">👉</span>
-                <span>Tap <strong>Today</strong> below to enter your shift times, or use the Clock buttons above.</span>
+              <div className="p-3 mb-3 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50 rounded-xl text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2.5">
+                <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span>Select any day above or tap <strong>Today</strong> below to enter your shift hours.</span>
               </div>
             )}
 
-            {/* Stacked 14 Day Cards */}
+            {/* Stacked Day Cards */}
             <div className="space-y-3">
               {records.map((record, index) => {
                 const isToday = record.date === todayDateStr;
@@ -2334,38 +2440,38 @@ function LandingTimesheet({
                     ref={el => {
                       dayCardRefs.current[index] = el;
                     }}
-                    className={`bg-white dark:bg-slate-800 rounded-2xl transition-all shadow-sm ${
+                    className={`bg-white dark:bg-slate-800/90 rounded-2xl transition-all ${
                       isToday
-                        ? 'border-2 border-indigo-600 dark:border-indigo-500 ring-2 ring-indigo-500/20'
+                        ? 'border-2 border-indigo-600 dark:border-indigo-500 ring-2 ring-indigo-500/15'
                         : dayWarning
-                        ? 'border-2 border-amber-300 dark:border-amber-600/80'
-                        : 'border border-gray-200/90 dark:border-slate-700/80'
+                        ? 'border border-amber-400 dark:border-amber-600/80'
+                        : 'border border-slate-200/90 dark:border-slate-700/80'
                     }`}
                   >
                     {/* Card Header (Accordion Trigger >= 44px tap target) */}
                     <button
                       type="button"
                       onClick={() => toggleAccordion(index)}
-                      className="w-full min-h-[52px] p-3.5 flex items-center justify-between text-left focus:outline-none"
+                      className="w-full min-h-[54px] p-3.5 flex items-center justify-between text-left focus:outline-none"
                     >
                       <div className="flex items-baseline gap-2 flex-wrap">
-                        <span className="text-lg sm:text-xl font-black text-gray-900 dark:text-white tracking-tight">
+                        <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
                           {record.day}
                         </span>
                         {(() => {
                           const { monthShort, dayNum, yearSuffix } = getSmartDateParts(record.date);
                           return (
-                            <span className="inline-flex items-baseline gap-1 text-gray-700 dark:text-slate-200">
+                            <span className="inline-flex items-baseline gap-1 text-slate-700 dark:text-slate-200">
                               {monthShort && (
-                                <span className="text-base sm:text-lg font-bold text-gray-600 dark:text-slate-300">
+                                <span className="text-sm sm:text-base font-semibold text-slate-500 dark:text-slate-400">
                                   {monthShort}
                                 </span>
                               )}
-                              <span className="text-xl sm:text-2xl font-black font-mono tabular-nums text-gray-900 dark:text-white">
+                              <span className="text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
                                 {dayNum}
                               </span>
                               {yearSuffix && (
-                                <span className="text-sm font-bold text-gray-500 dark:text-slate-400">
+                                <span className="text-xs font-semibold text-slate-400 dark:text-slate-500">
                                   {yearSuffix}
                                 </span>
                               )}
@@ -2373,14 +2479,14 @@ function LandingTimesheet({
                           );
                         })()}
                         {isToday && (
-                          <span className="bg-indigo-600 text-white text-[11px] font-extrabold px-2 py-0.5 rounded-full uppercase tracking-wider">
-                            Today
+                          <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                            · Today
                           </span>
                         )}
                         {outOfRange && (
-                          <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 rounded flex items-center gap-0.5">
+                          <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-0.5">
                             <AlertTriangle className="w-3 h-3" />
-                            Out of range
+                            <span>Out of range</span>
                           </span>
                         )}
                       </div>
@@ -2882,18 +2988,18 @@ function LandingTimesheet({
                       <td
                         className={`px-2.5 lg:px-3 py-2.5 align-middle ${
                           isToday
-                            ? 'bg-indigo-50/45 dark:bg-indigo-950/35 border-l-4 border-l-indigo-600 dark:border-l-indigo-400 print:bg-white print:border-l-0'
+                            ? 'bg-indigo-50/45 dark:bg-indigo-950/35 print:bg-white'
                             : 'bg-white dark:bg-slate-900'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1 flex-wrap">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-lg lg:text-xl xl:text-[22px] font-black text-gray-900 dark:text-white tracking-tight leading-none">
+                            <span className="text-lg lg:text-xl xl:text-[22px] font-black text-slate-900 dark:text-white tracking-tight leading-none">
                               {record.day.slice(0, 3)}
                             </span>
                             {isToday && (
-                              <span className="text-[10px] font-extrabold bg-indigo-600 text-white px-2 py-0.5 rounded-full uppercase shadow-xs ring-2 ring-indigo-400/50 animate-pulse print:animate-none print:ring-0">
-                                Today
+                              <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 print:hidden">
+                                · Today
                               </span>
                             )}
                             {hasNote && (
@@ -2903,7 +3009,6 @@ function LandingTimesheet({
                                 aria-describedby={`desktop-date-note-tooltip-${index}`}
                                 className="group/date-note relative inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/70 text-[10px] font-bold cursor-help focus:outline-none focus:ring-2 focus:ring-indigo-500 print:hidden pdf:hidden"
                               >
-                                <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 dark:bg-indigo-400 shrink-0" aria-hidden="true" />
                                 <FileText className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                 <span
                                   id={`desktop-date-note-tooltip-${index}`}
@@ -3374,7 +3479,7 @@ function LandingTimesheet({
 
               {signatureMode === 'draw' ? (
                 <div>
-                  <div className="relative border border-gray-300 dark:border-slate-700 rounded-2xl bg-white dark:bg-slate-800 overflow-hidden shadow-inner">
+                  <div className="relative border border-slate-300 dark:border-slate-700 rounded-2xl bg-white dark:bg-slate-800 overflow-hidden">
                     <SignatureCanvas
                       ref={sigCanvas}
                       penColor={isDarkMode ? '#ffffff' : '#000000'}
@@ -3384,8 +3489,14 @@ function LandingTimesheet({
                       }}
                       onEnd={handleCanvasEnd}
                     />
-                    <span className="pointer-events-none select-none absolute bottom-2 right-3 text-[10px] text-gray-400 dark:text-slate-500 print:hidden pdf:hidden">
-                      Sign with mouse or finger • or use &apos;Type Name&apos;
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none select-none absolute left-5 right-5 bottom-8 border-b border-dashed border-slate-300 dark:border-slate-600 flex items-end pb-1 print:hidden pdf:hidden"
+                    >
+                      <span className="text-xs font-mono text-slate-300 dark:text-slate-600 leading-none">×</span>
+                    </div>
+                    <span className="pointer-events-none select-none absolute bottom-2 right-3.5 text-[10px] text-slate-400 dark:text-slate-500 print:hidden pdf:hidden">
+                      Sign above line · or use &apos;Type Name&apos;
                     </span>
                   </div>
 
@@ -3644,17 +3755,13 @@ function LandingTimesheet({
               </p>
 
               {(lastSaved || sentLogs.length > 0) && (
-                <div className="pt-3 print:pt-1.5 border-t border-gray-200/70 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-2 text-xs print:text-[10px]">
+                <div className="pt-3 print:pt-1.5 border-t border-slate-200/70 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-2 text-xs print:text-[10px]">
                   {lastSaved && (
-                    <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-gray-200/80 dark:border-slate-700/80 text-gray-600 dark:text-slate-300 print:hidden pdf:hidden">
-                      <span className="relative flex h-2 w-2 shrink-0">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-                      </span>
-                      <span className="text-[11px] font-medium text-gray-500 dark:text-slate-400">
-                        Auto-saved
-                      </span>
-                      <span className="text-[11px] font-bold font-mono tabular-nums text-gray-800 dark:text-slate-200">
+                    <div className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400 print:hidden pdf:hidden">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span className="text-[11px] font-medium">Auto-saved</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[11px] font-semibold font-mono tabular-nums text-slate-700 dark:text-slate-300">
                         {lastSaved.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </span>
                     </div>
@@ -3673,42 +3780,37 @@ function LandingTimesheet({
         </div>
 
         {/* =========================================================================
-            MOBILE STICKY BOTTOM ACTION BAR (MOBILE ONLY)
-            - Always-visible [Send - primary] + [Print] + live Total Hours
-            - Respects safe-area-inset-bottom
-            - Buttons >= 44x44px
+            MOBILE STICKY BOTTOM ACTION BAR (MOBILE ONLY, <= 15% VIEWPORT CAP)
             ========================================================================= */}
-        <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-gray-200 dark:border-slate-800 px-4 py-3 shadow-[0_-4px_20px_rgba(0,0,0,0.08)] pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] flex items-center justify-between gap-3">
-          <div className="flex flex-col">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400">
-                Total Hours
-              </span>
+        <div className="md:hidden print:hidden pdf:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3.5 py-2 shadow-[0_-4px_20px_rgba(15,23,42,0.06)] pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] flex items-center justify-between gap-2.5">
+          <div className="flex flex-col min-w-0">
+            <div className="flex items-center gap-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+              <span>Total</span>
               {isOvertimePeriod && (
-                <span className="px-1.5 py-0.2 rounded bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800 text-[10px] font-extrabold uppercase">
-                  +{overtimePeriodHours.toFixed(2)} OT
+                <span className="text-rose-600 dark:text-rose-400 font-mono tabular-nums font-bold">
+                  · +{overtimePeriodHours.toFixed(2)} OT
                 </span>
               )}
             </div>
             <span
-              className={`text-xl font-black font-mono leading-tight ${
+              className={`text-lg font-black font-mono tabular-nums leading-tight ${
                 isOvertimePeriod
                   ? 'text-rose-600 dark:text-rose-400'
                   : 'text-indigo-600 dark:text-indigo-400'
               }`}
             >
               {totalHours || '0.00'}{' '}
-              <span className={`text-xs ${isOvertimePeriod ? 'text-rose-500' : 'text-gray-400'}`}>
+              <span className={`text-xs font-semibold ${isOvertimePeriod ? 'text-rose-500' : 'text-slate-400'}`}>
                 hrs
               </span>
             </span>
           </div>
 
-          <div className="flex items-center gap-2 flex-1 justify-end">
+          <div className="flex items-center gap-1.5 flex-1 justify-end">
             <button
               onClick={handleExportPDF}
               disabled={isGeneratingPDF}
-              className="min-h-[44px] min-w-[44px] px-3 py-2 text-sm font-bold text-gray-700 dark:text-slate-200 bg-gray-100 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl flex items-center gap-1.5 active:scale-95 disabled:opacity-60"
+              className="min-h-[44px] min-w-[44px] px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-center gap-1.5 active:scale-95 disabled:opacity-60 whitespace-nowrap shrink-0"
               aria-label="Export PDF timesheet"
               title="Download PDF"
             >
@@ -3719,7 +3821,7 @@ function LandingTimesheet({
             <button
               onClick={handlePrint}
               disabled={isGeneratingPDF}
-              className="min-h-[44px] min-w-[44px] px-3 py-2 text-sm font-bold text-gray-700 dark:text-slate-200 bg-gray-100 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl flex items-center gap-1.5 active:scale-95 disabled:opacity-60"
+              className="min-h-[44px] min-w-[44px] px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-center gap-1.5 active:scale-95 disabled:opacity-60 whitespace-nowrap shrink-0"
               aria-label="Print timesheet"
               title="Print"
             >
@@ -3730,7 +3832,7 @@ function LandingTimesheet({
             <button
               onClick={handleSendEmailClick}
               disabled={isSending}
-              className="min-h-[44px] px-5 py-2.5 text-sm font-extrabold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-all flex items-center justify-center gap-2 shadow-md active:scale-95 disabled:opacity-60 flex-1 max-w-[210px]"
+              className="min-h-[44px] px-4 py-2 text-sm font-bold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-all flex items-center justify-center gap-1.5 shadow-xs active:scale-95 disabled:opacity-60 flex-1 max-w-[180px] whitespace-nowrap shrink-0"
             >
               {isSending ? (
                 <>
@@ -4868,7 +4970,7 @@ function LandingTimesheet({
   );
 }
 
-export default function App() {
+function AppShell() {
   const [route, setRoute] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       return window.location.pathname || '/';
@@ -4876,25 +4978,60 @@ export default function App() {
     return '/';
   });
 
+  const [cloudState, setCloudState] = useState<CloudAuthState>(() => getCloudAuthState());
   const [session, setSession] = useState<{ user: AppUser; company: Company } | null>(() =>
     getCurrentSessionUser()
   );
+  const [migrationSummary, setMigrationSummary] = useState<LocalLegacyDataSummary | null>(null);
 
   useEffect(() => {
+    initCloudAuthListener();
+    return subscribeCloudAuthState(next => {
+      setCloudState(next);
+      if (next.phase === 'ready' && next.activeProfile && next.activeCompany) {
+        setSession({ user: next.activeProfile, company: next.activeCompany });
+        if (!hasSeenMigrationPrompt(next.activeProfile.id)) {
+          const summary = getLocalLegacyDataSummary();
+          if (summary.guestWorkedRowsCount > 0 || summary.legacyLocalRecordsCount > 0) {
+            setMigrationSummary(summary);
+          }
+        }
+      } else if (
+        next.phase === 'signed_out' ||
+        next.phase === 'access_denied' ||
+        next.phase === 'needs_setup' ||
+        next.phase === 'pending_invite'
+      ) {
+        setMigrationSummary(null);
+        setSession(getCurrentSessionUser());
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    const syncGlobalTheme = () => {
+      const savedTheme = localStorage.getItem('theme');
+      document.documentElement.classList.toggle('dark', savedTheme === 'dark');
+    };
+    syncGlobalTheme();
+
     const handlePopState = () => {
       setRoute(window.location.pathname || '/');
       setSession(getCurrentSessionUser());
+      syncGlobalTheme();
     };
     const handleStoreUpdate = () => {
       setSession(getCurrentSessionUser());
     };
     window.addEventListener('popstate', handlePopState);
+    window.addEventListener('storage', syncGlobalTheme);
     window.addEventListener('tsm-store-updated', handleStoreUpdate);
     return () => {
       window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('storage', syncGlobalTheme);
       window.removeEventListener('tsm-store-updated', handleStoreUpdate);
     };
-  }, []);
+  }, [route]);
 
   const navigate = useCallback((path: string) => {
     if (typeof window !== 'undefined' && window.location.pathname !== path) {
@@ -4905,14 +5042,95 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
 
-  const currentSession = session || getCurrentSessionUser();
+  const handleCleanSignOut = useCallback(() => {
+    setMigrationSummary(null);
+    setSession(null);
+    navigate('/');
+  }, [navigate]);
 
-  if (route.startsWith('/auth')) {
+  const currentSession =
+    cloudState.phase === 'ready' && cloudState.activeProfile && cloudState.activeCompany
+      ? { user: cloudState.activeProfile, company: cloudState.activeCompany }
+      : session || getCurrentSessionUser();
+
+  const isProtectedRoute =
+    route.startsWith('/admin') ||
+    route.startsWith('/clock') ||
+    route.startsWith('/my-hours') ||
+    route.startsWith('/account');
+
+  const needsCloudIntervention =
+    cloudState.phase === 'needs_setup' ||
+    cloudState.phase === 'pending_invite' ||
+    cloudState.phase === 'access_denied';
+
+  const renderMigrationOverlay = () => {
+    if (
+      !migrationSummary ||
+      cloudState.phase !== 'ready' ||
+      !cloudState.activeCompany ||
+      !cloudState.activeProfile
+    ) {
+      return null;
+    }
+    return (
+      <MigrationModal
+        company={cloudState.activeCompany}
+        profile={cloudState.activeProfile}
+        summary={migrationSummary}
+        onClose={() => setMigrationSummary(null)}
+      />
+    );
+  };
+
+  // Hold protected routes smoothly while Firebase restores persisted auth session on refresh
+  if (isProtectedRoute && !currentSession && cloudState.phase === 'initializing') {
+    return (
+      <div className="min-h-screen app-canvas-bg text-slate-900 dark:text-slate-100 flex items-center justify-center p-4">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
+          <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
+            Restoring your cloud workspace...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // Always show AuthScreen for /auth or when cloud account requires setup, invite acceptance, or is access_denied
+  if (route.startsWith('/auth') || (isProtectedRoute && needsCloudIntervention)) {
     return (
       <AuthScreen
         onNavigate={navigate}
+        intendedPath={isProtectedRoute ? route : undefined}
         onAuthenticated={(u, c) => setSession({ user: u, company: c })}
       />
+    );
+  }
+
+  if (route.startsWith('/account')) {
+    if (!currentSession) {
+      return (
+        <AuthScreen
+          onNavigate={navigate}
+          intendedPath="/account"
+          onAuthenticated={(u, c) => {
+            setSession({ user: u, company: c });
+            navigate('/account');
+          }}
+        />
+      );
+    }
+    return (
+      <>
+        <AccountSettingsScreen
+          user={currentSession.user}
+          company={currentSession.company}
+          onNavigate={navigate}
+          onSignOut={handleCleanSignOut}
+        />
+        {renderMigrationOverlay()}
+      </>
     );
   }
 
@@ -4921,6 +5139,7 @@ export default function App() {
       return (
         <AuthScreen
           onNavigate={navigate}
+          intendedPath="/clock"
           onAuthenticated={(u, c) => {
             setSession({ user: u, company: c });
             navigate('/clock');
@@ -4929,15 +5148,15 @@ export default function App() {
       );
     }
     return (
-      <PunchClockScreen
-        user={currentSession.user}
-        company={currentSession.company}
-        onNavigate={navigate}
-        onSignOut={() => {
-          setSession(null);
-          navigate('/auth');
-        }}
-      />
+      <>
+        <PunchClockScreen
+          user={currentSession.user}
+          company={currentSession.company}
+          onNavigate={navigate}
+          onSignOut={handleCleanSignOut}
+        />
+        {renderMigrationOverlay()}
+      </>
     );
   }
 
@@ -4946,6 +5165,7 @@ export default function App() {
       return (
         <AuthScreen
           onNavigate={navigate}
+          intendedPath="/my-hours"
           onAuthenticated={(u, c) => {
             setSession({ user: u, company: c });
             navigate('/my-hours');
@@ -4954,15 +5174,15 @@ export default function App() {
       );
     }
     return (
-      <MyHoursScreen
-        user={currentSession.user}
-        company={currentSession.company}
-        onNavigate={navigate}
-        onSignOut={() => {
-          setSession(null);
-          navigate('/auth');
-        }}
-      />
+      <>
+        <MyHoursScreen
+          user={currentSession.user}
+          company={currentSession.company}
+          onNavigate={navigate}
+          onSignOut={handleCleanSignOut}
+        />
+        {renderMigrationOverlay()}
+      </>
     );
   }
 
@@ -4971,6 +5191,7 @@ export default function App() {
       return (
         <AuthScreen
           onNavigate={navigate}
+          intendedPath="/admin"
           onAuthenticated={(u, c) => {
             setSession({ user: u, company: c });
             if (u.role === 'Admin' || u.role === 'Manager') {
@@ -4984,27 +5205,27 @@ export default function App() {
     }
     if (currentSession.user.role === 'Employee') {
       return (
-        <MyHoursScreen
-          user={currentSession.user}
-          company={currentSession.company}
-          onNavigate={navigate}
-          onSignOut={() => {
-            setSession(null);
-            navigate('/auth');
-          }}
-        />
+        <>
+          <MyHoursScreen
+            user={currentSession.user}
+            company={currentSession.company}
+            onNavigate={navigate}
+            onSignOut={handleCleanSignOut}
+          />
+          {renderMigrationOverlay()}
+        </>
       );
     }
     return (
-      <AdminConsole
-        user={currentSession.user}
-        company={currentSession.company}
-        onNavigate={navigate}
-        onSignOut={() => {
-          setSession(null);
-          navigate('/auth');
-        }}
-      />
+      <>
+        <AdminConsole
+          user={currentSession.user}
+          company={currentSession.company}
+          onNavigate={navigate}
+          onSignOut={handleCleanSignOut}
+        />
+        {renderMigrationOverlay()}
+      </>
     );
   }
 
@@ -5016,4 +5237,13 @@ export default function App() {
     />
   );
 }
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppShell />
+    </ErrorBoundary>
+  );
+}
+
 

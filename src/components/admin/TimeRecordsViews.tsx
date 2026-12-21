@@ -7,7 +7,6 @@ import {
   Trash2,
   ChevronLeft,
   ChevronRight,
-  Check,
   X,
   Lock,
   ArrowUpDown,
@@ -30,6 +29,8 @@ import {
   createAdjustmentEntry,
   createWorkEntries,
   deleteTimeRecords,
+  getOvertimeEvaluationOptions,
+  getPtoTypes,
   getTodayISO,
   importWorkEntriesFromRows,
   setRecordsApproval,
@@ -37,14 +38,16 @@ import {
 } from '../../services/dataStore';
 import {
   addDaysISO,
+  describeEditLockStatus,
+  EDIT_LOCK_TOOLTIP,
   EvaluatedRecord,
   evaluateRecordsWithOvertime,
   formatDateDisplay,
-  formatDateISO,
   formatHours,
   formatTimeDisplay,
   getPayPeriodRange,
   getWeekStartDateStr,
+  isRecordEditLocked,
   isRecordFullyApproved,
   listDatesInRange,
   summarizeEvaluatedRecords,
@@ -69,6 +72,9 @@ const ABSENCE_TYPES: AbsenceType[] = [
   'Comp Time',
   'Unpaid Leave',
 ];
+
+const inputClass =
+  'w-full min-h-[40px] px-3 py-2 text-xs border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 transition-colors';
 
 export default function TimeRecordsViews({
   company,
@@ -124,9 +130,12 @@ export default function TimeRecordsViews({
   const [absDate, setAbsDate] = useState(todayISO);
   const [absUserIds, setAbsUserIds] = useState<string[]>([]);
   const [absType, setAbsType] = useState<AbsenceType>('Sick');
+  const [absPtoTypeId, setAbsPtoTypeId] = useState('');
   const [absHours, setAbsHours] = useState('8.00');
   const [absIsPaid, setAbsIsPaid] = useState(true);
   const [absComment, setAbsComment] = useState('');
+  const [absAdminOverride, setAbsAdminOverride] = useState(false);
+  const [absRequiresOverride, setAbsRequiresOverride] = useState(false);
   const [absError, setAbsError] = useState('');
 
   const [showAddAdjustment, setShowAddAdjustment] = useState(false);
@@ -166,9 +175,20 @@ export default function TimeRecordsViews({
     return map;
   }, [users]);
 
+  const ptoTypes = useMemo(() => getPtoTypes(company.id), [company.id, records]);
+  const otEvalOptions = useMemo(
+    () => getOvertimeEvaluationOptions(company.id),
+    [company.id, records]
+  );
+
   const evaluatedMap = useMemo(
-    () => evaluateRecordsWithOvertime(records, company, usersById),
-    [records, company, usersById]
+    () => evaluateRecordsWithOvertime(records, company, usersById, undefined, otEvalOptions),
+    [records, company, usersById, otEvalOptions]
+  );
+
+  const editLockStatusText = useMemo(
+    () => describeEditLockStatus(company, todayISO),
+    [company, todayISO]
   );
 
   const applyQuickDate = (preset: string) => {
@@ -254,7 +274,7 @@ export default function TimeRecordsViews({
       workingNow: entryWorkingNow,
       comment: entryComment,
     });
-    if (!res.ok) {
+    if ('error' in res) {
       setEntryError(res.error);
       return;
     }
@@ -274,20 +294,34 @@ export default function TimeRecordsViews({
   const handleSaveAbsence = (e: React.FormEvent) => {
     e.preventDefault();
     setAbsError('');
+    const matchedPto = ptoTypes.find(
+      t =>
+        (absPtoTypeId && t.id === absPtoTypeId) ||
+        t.name.toLowerCase() === String(absType).toLowerCase()
+    );
     const res = createAbsenceEntries(company.id, {
       userIds: absUserIds,
       date: absDate,
       absenceType: absType,
+      ptoTypeId: matchedPto?.id,
       hours: parseFloat(absHours),
       isPaid: absIsPaid,
       comment: absComment,
+      actorRole: currentUser.role,
+      actorName: currentUser.fullName,
+      adminNegativeOverride: currentUser.role === 'Admin' && absAdminOverride,
     });
-    if (!res.ok) {
+    if ('error' in res) {
       setAbsError(res.error);
+      if (res.requiresAdminOverride && currentUser.role === 'Admin') {
+        setAbsRequiresOverride(true);
+      }
       return;
     }
     onRefresh();
     setShowAddAbsence(false);
+    setAbsAdminOverride(false);
+    setAbsRequiresOverride(false);
     setBanner({
       type: 'success',
       text: `Added ${absType} absence (${absHours} hrs) for ${res.created.length} employee(s).`,
@@ -305,7 +339,7 @@ export default function TimeRecordsViews({
       value: parseFloat(adjValue),
       comment: adjComment,
     });
-    if (!res.ok) {
+    if ('error' in res) {
       setAdjError(res.error);
       return;
     }
@@ -318,6 +352,13 @@ export default function TimeRecordsViews({
   };
 
   const openEditModal = (rec: TimeRecord) => {
+    if (isRecordEditLocked(rec, company, todayISO)) {
+      setBanner({
+        type: 'error',
+        text: EDIT_LOCK_TOOLTIP,
+      });
+      return;
+    }
     if (isRecordFullyApproved(rec, company)) {
       setBanner({
         type: 'error',
@@ -365,7 +406,7 @@ export default function TimeRecordsViews({
     }
 
     const res = updateTimeRecord(company.id, editingRecord.id, updates);
-    if (!res.ok) {
+    if ('error' in res) {
       setEditError(res.error);
       return;
     }
@@ -375,6 +416,13 @@ export default function TimeRecordsViews({
   };
 
   const handleDeleteSingle = (rec: TimeRecord) => {
+    if (isRecordEditLocked(rec, company, todayISO)) {
+      setBanner({
+        type: 'error',
+        text: EDIT_LOCK_TOOLTIP,
+      });
+      return;
+    }
     if (isRecordFullyApproved(rec, company)) {
       setBanner({
         type: 'error',
@@ -383,7 +431,7 @@ export default function TimeRecordsViews({
       return;
     }
     const res = deleteTimeRecords(company.id, [rec.id]);
-    if (!res.ok) {
+    if ('error' in res) {
       setBanner({ type: 'error', text: res.error });
       return;
     }
@@ -426,7 +474,8 @@ export default function TimeRecordsViews({
         failedRows: [
           {
             rowNumber: 1,
-            reason: 'Could not read the uploaded file. Please upload a valid CSV or Excel (.xlsx) file with columns Name, Date, In, Out.',
+            reason:
+              'Could not read the uploaded file. Please upload a valid CSV or Excel (.xlsx) file with columns Name, Date, In, Out.',
           },
         ],
       });
@@ -536,38 +585,46 @@ export default function TimeRecordsViews({
 
   const handleDayBulkApproveManager = (approve: boolean) => {
     if (selectedDayRecordIds.length === 0 || !canApproveAsManager) return;
-    setRecordsApproval(company.id, selectedDayRecordIds, {
+    const res = setRecordsApproval(company.id, selectedDayRecordIds, {
       approvedByManager: approve,
     });
+    if ('error' in res) {
+      setBanner({ type: 'error', text: res.error });
+      return;
+    }
     setSelectedDayRecordIds([]);
     onRefresh();
     setBanner({
       type: 'success',
       text: approve
-        ? `Approved ${selectedDayRecordIds.length} selected record(s) as Manager.`
-        : `Unapproved ${selectedDayRecordIds.length} selected record(s) as Manager.`,
+        ? `Approved ${res.updatedCount} selected record(s) as Manager.`
+        : `Unapproved ${res.updatedCount} selected record(s) as Manager.`,
     });
   };
 
   const handleDayBulkApproveEmployee = (approve: boolean) => {
     if (selectedDayRecordIds.length === 0 || !canActAsEmployeeInDayView) return;
-    setRecordsApproval(company.id, selectedDayRecordIds, {
+    const res = setRecordsApproval(company.id, selectedDayRecordIds, {
       approvedByEmployee: approve,
     });
+    if ('error' in res) {
+      setBanner({ type: 'error', text: res.error });
+      return;
+    }
     setSelectedDayRecordIds([]);
     onRefresh();
     setBanner({
       type: 'success',
       text: approve
-        ? `Approved ${selectedDayRecordIds.length} selected record(s) as Employee.`
-        : `Unapproved ${selectedDayRecordIds.length} selected record(s) as Employee.`,
+        ? `Approved ${res.updatedCount} selected record(s) as Employee.`
+        : `Unapproved ${res.updatedCount} selected record(s) as Employee.`,
     });
   };
 
   const handleDayBulkDelete = () => {
     if (selectedDayRecordIds.length === 0) return;
     const res = deleteTimeRecords(company.id, selectedDayRecordIds);
-    if (!res.ok) {
+    if ('error' in res) {
       setBanner({ type: 'error', text: res.error });
       return;
     }
@@ -577,26 +634,46 @@ export default function TimeRecordsViews({
   };
 
   const renderApprovedStatus = (rec: TimeRecord) => {
-    if (company.approvalMode === 'Off') return <span className="text-slate-400">—</span>;
+    if (company.approvalMode === 'Off') {
+      return <span className="text-slate-400 dark:text-slate-500">—</span>;
+    }
     const mgr = rec.approvedByManager ? '✓ manager' : '— manager';
     if (company.approvalMode === 'Manager only') {
       return (
-        <span className={rec.approvedByManager ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
+        <span
+          className={
+            rec.approvedByManager
+              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+              : 'text-slate-400 dark:text-slate-500'
+          }
+        >
           {rec.approvedByManager ? '✓ manager' : '—'}
         </span>
       );
     }
     const emp = rec.approvedByEmployee ? '✓ employee' : '— employee';
     if (!rec.approvedByManager && !rec.approvedByEmployee) {
-      return <span className="text-slate-400">—</span>;
+      return <span className="text-slate-400 dark:text-slate-500">—</span>;
     }
     return (
-      <span className="text-xs font-medium text-slate-700">
-        <span className={rec.approvedByManager ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
+      <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+        <span
+          className={
+            rec.approvedByManager
+              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+              : 'text-slate-400 dark:text-slate-500'
+          }
+        >
           {mgr}
         </span>{' '}
         /{' '}
-        <span className={rec.approvedByEmployee ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
+        <span
+          className={
+            rec.approvedByEmployee
+              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+              : 'text-slate-400 dark:text-slate-500'
+          }
+        >
           {emp}
         </span>
       </span>
@@ -605,16 +682,16 @@ export default function TimeRecordsViews({
 
   return (
     <div className="space-y-5">
-      {/* Sub-navigation tabs: List View | Day View */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
-        <div className="flex items-center gap-2">
+      {/* Sub-navigation Segmented Control: List View | Day View + Primary Record Actions */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+        <div className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/60 rounded-xl self-start">
           <button
             type="button"
             onClick={() => setSubView('list')}
-            className={`px-4 py-2 text-xs sm:text-sm font-bold rounded-lg transition-colors whitespace-nowrap ${
+            className={`min-h-[36px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
               subView === 'list'
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
             List View
@@ -622,10 +699,10 @@ export default function TimeRecordsViews({
           <button
             type="button"
             onClick={() => setSubView('day')}
-            className={`px-4 py-2 text-xs sm:text-sm font-bold rounded-lg transition-colors whitespace-nowrap ${
+            className={`min-h-[36px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
               subView === 'day'
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
             Day View
@@ -637,7 +714,7 @@ export default function TimeRecordsViews({
           <button
             type="button"
             onClick={() => openAddEntryDialog()}
-            className="px-3 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+            className="min-h-[40px] px-3.5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Add Entry</span>
@@ -645,16 +722,20 @@ export default function TimeRecordsViews({
           <button
             type="button"
             onClick={() => {
+              const defaultPto = ptoTypes.find(t => t.name === 'Sick') || ptoTypes[0];
               setAbsUserIds([]);
               setAbsDate(todayISO);
-              setAbsType('Sick');
+              setAbsType((defaultPto?.name || 'Sick') as AbsenceType);
+              setAbsPtoTypeId(defaultPto?.id || '');
               setAbsHours('8.00');
-              setAbsIsPaid(true);
+              setAbsIsPaid(defaultPto ? defaultPto.paidDefault : true);
               setAbsComment('');
+              setAbsAdminOverride(false);
+              setAbsRequiresOverride(false);
               setAbsError('');
               setShowAddAbsence(true);
             }}
-            className="px-3 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+            className="min-h-[40px] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Add Absence</span>
@@ -671,7 +752,7 @@ export default function TimeRecordsViews({
               setAdjError('');
               setShowAddAdjustment(true);
             }}
-            className="px-3 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+            className="min-h-[40px] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Add Adjustment</span>
@@ -682,7 +763,7 @@ export default function TimeRecordsViews({
               setImportReport(null);
               setShowImportModal(true);
             }}
-            className="px-3 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+            className="min-h-[40px] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>Import Excel</span>
@@ -692,37 +773,42 @@ export default function TimeRecordsViews({
 
       {banner && (
         <div
-          className={`p-3 rounded-lg border text-xs font-semibold flex items-center justify-between ${
+          role="alert"
+          className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
             banner.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-red-50 border-red-200 text-red-700'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-200'
+              : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300'
           }`}
         >
           <span className="flex items-center gap-2">
             {banner.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             ) : (
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
             )}
             {banner.text}
           </span>
-          <button onClick={() => setBanner(null)}>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
       {/* Filter Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3.5 print:hidden">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
           <div>
-            <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
               Department
             </label>
             <select
               value={deptFilter}
               onChange={e => setDeptFilter(e.target.value)}
-              className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              className={inputClass}
             >
               <option value="ALL">All Departments</option>
               {departments.map(d => (
@@ -734,13 +820,13 @@ export default function TimeRecordsViews({
           </div>
 
           <div>
-            <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
               Quick Dates
             </label>
             <select
               value={quickDate}
               onChange={e => applyQuickDate(e.target.value)}
-              className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              className={inputClass}
             >
               {[
                 'Today',
@@ -758,39 +844,39 @@ export default function TimeRecordsViews({
           </div>
 
           <div>
-            <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
               From Date
             </label>
             <input
               type="date"
               value={fromDate}
               onChange={e => setFromDate(e.target.value)}
-              className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              className={inputClass}
             />
           </div>
 
           <div>
-            <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
               To Date
             </label>
             <input
               type="date"
               value={toDate}
               onChange={e => setToDate(e.target.value)}
-              className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              className={inputClass}
             />
           </div>
 
           {subView === 'list' && (
             <>
               <div>
-                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
                   Record Type
                 </label>
                 <select
                   value={recordTypeFilter}
                   onChange={e => setRecordTypeFilter(e.target.value as 'ALL' | RecordType)}
-                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                  className={inputClass}
                 >
                   <option value="ALL">All</option>
                   <option value="Work">Work</option>
@@ -800,17 +886,17 @@ export default function TimeRecordsViews({
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
                   Search by Name
                 </label>
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
                     value={searchName}
                     onChange={e => setSearchName(e.target.value)}
                     placeholder="Employee name..."
-                    className="w-full min-h-[38px] pl-8 pr-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    className={`${inputClass} pl-8`}
                   />
                 </div>
               </div>
@@ -818,22 +904,30 @@ export default function TimeRecordsViews({
           )}
         </div>
 
-        {subView === 'list' && (
-          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={groupByDate}
-                onChange={e => setGroupByDate(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-slate-900"
-              />
-              <span>Group by Date</span>
-            </label>
-            <span className="text-xs text-slate-500">
-              Showing {filteredListRecords.length} record(s)
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-4">
+            {subView === 'list' && (
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={groupByDate}
+                  onChange={e => setGroupByDate(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-slate-900 dark:accent-indigo-500"
+                />
+                <span>Group by Date</span>
+              </label>
+            )}
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400">
+              <Lock className="w-3.5 h-3.5 text-slate-400" />
+              <span>{editLockStatusText}</span>
             </span>
           </div>
-        )}
+          {subView === 'list' && (
+            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              Showing {filteredListRecords.length} record(s)
+            </span>
+          )}
+        </div>
       </div>
 
       {/* =====================================================================
@@ -842,39 +936,45 @@ export default function TimeRecordsViews({
       {subView === 'list' && (
         <>
           {/* Summary Strip above table: Paid Hours, Unpaid Hours, Total Hours */}
-          <div className="grid grid-cols-3 gap-4 bg-white border border-slate-200 rounded-xl p-4">
-            <div>
-              <div className="text-xs font-medium text-slate-500">Paid Hours</div>
-              <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+          <div className="grid grid-cols-3 divide-x divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl">
+            <div className="p-4 sm:p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Paid Hours
+              </div>
+              <div className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
                 {formatHours(listSummary.paidHours, company.timeTotalsFormat)}
               </div>
             </div>
-            <div>
-              <div className="text-xs font-medium text-slate-500">Unpaid Hours</div>
-              <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+            <div className="p-4 sm:p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Unpaid Hours
+              </div>
+              <div className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
                 {formatHours(listSummary.unpaidHours, company.timeTotalsFormat)}
               </div>
             </div>
-            <div>
-              <div className="text-xs font-medium text-slate-500">Total Hours</div>
-              <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+            <div className="p-4 sm:p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Total Hours
+              </div>
+              <div className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-indigo-600 dark:text-indigo-400 mt-1">
                 {formatHours(listSummary.totalHours, company.timeTotalsFormat)}
               </div>
             </div>
           </div>
 
           {/* List View Table */}
-          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-              <thead className="bg-slate-50 text-slate-600 font-bold uppercase tracking-wider">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800 text-left text-xs">
+              <thead className="bg-slate-50/80 dark:bg-slate-950/50 text-slate-600 dark:text-slate-400 font-semibold">
                 <tr>
-                  <th className="px-3 py-3 w-12">#</th>
+                  <th className="px-4 py-3 w-12">#</th>
                   <th className="px-3 py-3">Full Name</th>
                   <th className="px-3 py-3">
                     <button
                       type="button"
                       onClick={() => setSortAsc(!sortAsc)}
-                      className="inline-flex items-center gap-1 hover:text-slate-900"
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white transition-colors"
                     >
                       <span>Date</span>
                       <ArrowUpDown className="w-3.5 h-3.5" />
@@ -885,21 +985,39 @@ export default function TimeRecordsViews({
                   <th className="px-3 py-3 text-right">Hours</th>
                   <th className="px-3 py-3">Type</th>
                   {company.approvalMode !== 'Off' && <th className="px-3 py-3">Approved</th>}
-                  <th className="px-3 py-3 text-right">Actions</th>
+                  <th className="px-4 py-3 text-right print:hidden">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {filteredListRecords.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
-                      No time records match the current filters.
+                    <td
+                      colSpan={9}
+                      className="px-4 py-10 text-center text-slate-500 dark:text-slate-400"
+                    >
+                      <p>No time records match the current filters.</p>
+                      <button
+                        type="button"
+                        onClick={() => openAddEntryDialog()}
+                        className="mt-2.5 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add First Entry</span>
+                      </button>
                     </td>
                   </tr>
                 ) : (
                   filteredListRecords.map((rec, idx) => {
                     const u = usersById[rec.userId];
                     const ev = evaluatedMap.get(rec.id);
-                    const locked = isRecordFullyApproved(rec, company);
+                    const editLocked = isRecordEditLocked(rec, company, todayISO);
+                    const approvedLocked = isRecordFullyApproved(rec, company);
+                    const locked = editLocked || approvedLocked;
+                    const lockTooltip = editLocked
+                      ? EDIT_LOCK_TOOLTIP
+                      : approvedLocked
+                      ? 'Fully approved records are locked — unapprove to edit.'
+                      : undefined;
                     const prevDate = idx > 0 ? filteredListRecords[idx - 1].date : null;
                     const showDateGroupHeader = groupByDate && rec.date !== prevDate;
 
@@ -931,6 +1049,9 @@ export default function TimeRecordsViews({
                     let typeDisplay = rec.recordType as string;
                     if (rec.recordType === 'Absence') {
                       typeDisplay = `Absence (${rec.absenceType}${rec.isPaid ? ', Paid' : ', Unpaid'})`;
+                      if (rec.ptoNegativeOverride) {
+                        typeDisplay += ' · Admin Override';
+                      }
                     } else if (rec.recordType === 'Adjustment') {
                       typeDisplay = `Adjustment (${rec.adjustmentOp})`;
                     }
@@ -938,93 +1059,108 @@ export default function TimeRecordsViews({
                     return (
                       <React.Fragment key={rec.id}>
                         {showDateGroupHeader && (
-                          <tr className="bg-slate-100/80">
-                            <td colSpan={9} className="px-3 py-2 font-bold text-slate-800">
+                          <tr className="bg-slate-100/80 dark:bg-slate-800/60">
+                            <td
+                              colSpan={9}
+                              className="px-4 py-2 font-bold text-slate-800 dark:text-slate-200"
+                            >
                               Date: {formatDateDisplay(rec.date, company.dateFormat)} ({rec.date})
                             </td>
                           </tr>
                         )}
-                        <tr className="hover:bg-slate-50">
-                          <td className="px-3 py-2.5 font-mono text-slate-500">{idx + 1}</td>
-                          <td className="px-3 py-2.5 font-semibold text-slate-900">
+                        <tr className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors">
+                          <td className="px-4 py-2.5 font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                            {idx + 1}
+                          </td>
+                          <td className="px-3 py-2.5 font-semibold text-slate-900 dark:text-white">
                             {u?.fullName || 'Unknown'}
                             {u?.archived && (
                               <span className="ml-1.5 text-[11px] font-normal text-slate-400">
-                                (Archived)
+                                · Archived
                               </span>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700">
+                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700 dark:text-slate-300">
                             {formatDateDisplay(rec.date, company.dateFormat)}
                           </td>
-                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-800">
+                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             {rec.recordType === 'Work'
                               ? formatTimeDisplay(rec.timeIn, company.timeFormat)
                               : '—'}
                             {rec.lateIn && (
-                              <span className="ml-1.5 text-[11px] font-bold text-amber-700">
+                              <span className="ml-1.5 text-[11px] font-bold text-amber-600 dark:text-amber-400">
                                 · Late IN
                               </span>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-800">
+                          <td className="px-3 py-2.5 font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             {rec.recordType === 'Work'
                               ? rec.workingNow || !rec.timeOut
                                 ? 'Working Now'
                                 : formatTimeDisplay(rec.timeOut, company.timeFormat)
                               : '—'}
                             {rec.earlyOut && (
-                              <span className="ml-1.5 text-[11px] font-bold text-amber-700">
+                              <span className="ml-1.5 text-[11px] font-bold text-amber-600 dark:text-amber-400">
                                 · Early OUT
                               </span>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold text-slate-900">
-                            {hoursDisplay}
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                            <div>{hoursDisplay}</div>
+                            {ev && (ev.otHours > 0 || ev.dtHours > 0) && (
+                              <div className="text-[10px] font-semibold text-rose-600 dark:text-rose-400">
+                                {ev.otHours > 0 &&
+                                  `OT ${formatHours(ev.otHours, company.timeTotalsFormat)}`}
+                                {ev.otHours > 0 && ev.dtHours > 0 && ' · '}
+                                {ev.dtHours > 0 &&
+                                  `DT ${formatHours(ev.dtHours, company.timeTotalsFormat)}`}
+                              </div>
+                            )}
                           </td>
-                          <td className="px-3 py-2.5 text-slate-700">
+                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-300">
                             <div>{typeDisplay}</div>
                             {rec.comment && (
-                              <div className="text-[11px] text-slate-400 truncate max-w-[180px]">
+                              <div className="text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-[180px]">
                                 {rec.comment}
+                              </div>
+                            )}
+                            {rec.employeeEditNote && (
+                              <div className="text-[11px] text-indigo-600 dark:text-indigo-400 truncate max-w-[180px]">
+                                Edit note: {rec.employeeEditNote}
                               </div>
                             )}
                           </td>
                           {company.approvalMode !== 'Off' && (
                             <td className="px-3 py-2.5">{renderApprovedStatus(rec)}</td>
                           )}
-                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <td className="px-4 py-2 text-right whitespace-nowrap print:hidden">
                             <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={locked}
-                                onClick={() => openEditModal(rec)}
-                                title={
-                                  locked
-                                    ? 'Fully approved records are locked — unapprove to edit.'
-                                    : 'Edit record'
-                                }
-                                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded disabled:opacity-40 disabled:cursor-not-allowed"
-                              >
-                                {locked ? (
-                                  <Lock className="w-3.5 h-3.5 text-slate-400" />
-                                ) : (
-                                  <Edit2 className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={locked}
-                                onClick={() => handleDeleteSingle(rec)}
-                                title={
-                                  locked
-                                    ? 'Fully approved records are locked — unapprove to edit.'
-                                    : 'Delete record'
-                                }
-                                className="p-1.5 text-red-600 hover:bg-red-50 rounded disabled:opacity-40 disabled:cursor-not-allowed"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              <span title={lockTooltip}>
+                                <button
+                                  type="button"
+                                  disabled={locked}
+                                  onClick={() => openEditModal(rec)}
+                                  title={lockTooltip || 'Edit record'}
+                                  className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                                >
+                                  {locked ? (
+                                    <Lock className="w-3.5 h-3.5 text-slate-400" />
+                                  ) : (
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </span>
+                              <span title={lockTooltip}>
+                                <button
+                                  type="button"
+                                  disabled={locked}
+                                  onClick={() => handleDeleteSingle(rec)}
+                                  title={lockTooltip || 'Delete record'}
+                                  className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </span>
                             </div>
                           </td>
                         </tr>
@@ -1044,7 +1180,7 @@ export default function TimeRecordsViews({
       {subView === 'day' && (
         <div className="space-y-4">
           {/* Employee Prev/Next & Search + Bulk Actions */}
-          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 print:hidden">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -1053,7 +1189,7 @@ export default function TimeRecordsViews({
                   const prev = dayViewEmployees[currentDayEmpIndex - 1];
                   if (prev) setSelectedDayEmployeeId(prev.id);
                 }}
-                className="p-2 border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
                 title="Previous Employee"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -1062,7 +1198,7 @@ export default function TimeRecordsViews({
               <select
                 value={currentDayEmployee?.id || ''}
                 onChange={e => setSelectedDayEmployeeId(e.target.value)}
-                className="min-h-[38px] px-3 py-1.5 text-sm font-bold border border-slate-300 rounded-lg bg-white text-slate-900"
+                className="min-h-[40px] px-3 py-1.5 text-sm font-bold border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
               >
                 {dayViewEmployees.map(u => (
                   <option key={u.id} value={u.id}>
@@ -1078,20 +1214,20 @@ export default function TimeRecordsViews({
                   const next = dayViewEmployees[currentDayEmpIndex + 1];
                   if (next) setSelectedDayEmployeeId(next.id);
                 }}
-                className="p-2 border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
                 title="Next Employee"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
 
               <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={daySearchTerm}
                   onChange={e => setDaySearchTerm(e.target.value)}
                   placeholder="Filter employee..."
-                  className="min-h-[38px] pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                  className="min-h-[40px] pl-8 pr-3 py-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                 />
               </div>
             </div>
@@ -1104,7 +1240,7 @@ export default function TimeRecordsViews({
                       type="button"
                       onClick={() => handleDayBulkApproveManager(true)}
                       disabled={selectedDayRecordIds.length === 0}
-                      className="px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      className="min-h-[38px] px-3.5 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl disabled:opacity-40 whitespace-nowrap transition-colors"
                     >
                       Approve
                     </button>
@@ -1114,7 +1250,7 @@ export default function TimeRecordsViews({
                       type="button"
                       onClick={() => handleDayBulkApproveEmployee(true)}
                       disabled={selectedDayRecordIds.length === 0}
-                      className="px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-100 hover:bg-emerald-200 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 bg-emerald-100 dark:bg-emerald-950/60 hover:bg-emerald-200 dark:hover:bg-emerald-900/70 rounded-xl disabled:opacity-40 whitespace-nowrap transition-colors"
                     >
                       Approve as Employee
                     </button>
@@ -1124,7 +1260,7 @@ export default function TimeRecordsViews({
                       type="button"
                       onClick={() => handleDayBulkApproveManager(false)}
                       disabled={selectedDayRecordIds.length === 0}
-                      className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl disabled:opacity-40 whitespace-nowrap transition-colors"
                     >
                       Unapprove as Manager
                     </button>
@@ -1134,7 +1270,7 @@ export default function TimeRecordsViews({
                       type="button"
                       onClick={() => handleDayBulkApproveEmployee(false)}
                       disabled={selectedDayRecordIds.length === 0}
-                      className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl disabled:opacity-40 whitespace-nowrap transition-colors"
                     >
                       Unapprove as Employee
                     </button>
@@ -1145,7 +1281,7 @@ export default function TimeRecordsViews({
                 type="button"
                 onClick={handleDayBulkDelete}
                 disabled={selectedDayRecordIds.length === 0}
-                className="px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 rounded-xl disabled:opacity-40 whitespace-nowrap transition-colors"
               >
                 Delete Selected
               </button>
@@ -1153,9 +1289,9 @@ export default function TimeRecordsViews({
           </div>
 
           {/* Weekly Grids for the Selected Employee */}
-          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
-            <table className="min-w-full divide-y divide-slate-200 text-xs">
-              <thead className="bg-slate-50 text-slate-600 font-bold uppercase tracking-wider">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+              <thead className="bg-slate-50/80 dark:bg-slate-950/50 text-slate-600 dark:text-slate-400 font-semibold">
                 <tr>
                   <th className="px-3 py-3 w-10"></th>
                   <th className="px-3 py-3 text-left">Date</th>
@@ -1168,18 +1304,21 @@ export default function TimeRecordsViews({
                   <th className="px-3 py-3 text-right">Paid</th>
                   <th className="px-3 py-3 text-right">Unpaid</th>
                   <th className="px-3 py-3 text-right">Total</th>
-                  <th className="px-3 py-3 text-right">Actions</th>
+                  <th className="px-3 py-3 text-right print:hidden">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-mono tabular-nums">
                 {dayViewWeeks.map(week => (
                   <React.Fragment key={week.weekStart}>
                     {week.days.map(dayItem => {
                       if (dayItem.records.length === 0) {
                         return (
-                          <tr key={dayItem.date} className="hover:bg-slate-50 text-slate-400">
+                          <tr
+                            key={dayItem.date}
+                            className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 text-slate-400 dark:text-slate-500 transition-colors"
+                          >
                             <td className="px-3 py-2"></td>
-                            <td className="px-3 py-2 text-slate-700 font-sans font-medium">
+                            <td className="px-3 py-2 text-slate-700 dark:text-slate-300 font-sans font-medium">
                               {formatDateDisplay(dayItem.date, company.dateFormat)}{' '}
                               <button
                                 type="button"
@@ -1187,7 +1326,7 @@ export default function TimeRecordsViews({
                                   currentDayEmployee &&
                                   openAddEntryDialog(currentDayEmployee.id, dayItem.date)
                                 }
-                                className="ml-2 text-indigo-600 hover:underline font-semibold text-[11px]"
+                                className="ml-2 text-indigo-600 dark:text-indigo-400 hover:underline font-semibold text-[11px] print:hidden"
                               >
                                 add
                               </button>
@@ -1215,7 +1354,7 @@ export default function TimeRecordsViews({
                             <td className="px-3 py-2 text-right">
                               {formatHours(0, company.timeTotalsFormat)}
                             </td>
-                            <td className="px-3 py-2 text-right"></td>
+                            <td className="px-3 py-2 text-right print:hidden"></td>
                           </tr>
                         );
                       }
@@ -1223,15 +1362,27 @@ export default function TimeRecordsViews({
                       return dayItem.records.map((ev, rIdx) => {
                         const rec = ev.record;
                         const checked = selectedDayRecordIds.includes(rec.id);
-                        const locked = isRecordFullyApproved(rec, company);
+                        const editLocked = isRecordEditLocked(rec, company, todayISO);
+                        const approvedLocked = isRecordFullyApproved(rec, company);
+                        const locked = editLocked || approvedLocked;
+                        const lockTooltip = editLocked
+                          ? EDIT_LOCK_TOOLTIP
+                          : approvedLocked
+                          ? 'Fully approved records are locked — unapprove to edit.'
+                          : undefined;
                         const absTotal = ev.paidAbsenceHours + ev.unpaidAbsenceHours;
 
                         return (
-                          <tr key={rec.id} className="hover:bg-slate-50 text-slate-800">
-                            <td className="px-3 py-2">
+                          <tr
+                            key={rec.id}
+                            className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 text-slate-800 dark:text-slate-200 transition-colors"
+                          >
+                            <td className="px-3 py-2" title={editLocked ? EDIT_LOCK_TOOLTIP : undefined}>
                               <input
                                 type="checkbox"
                                 checked={checked}
+                                disabled={editLocked}
+                                title={editLocked ? EDIT_LOCK_TOOLTIP : undefined}
                                 onChange={e => {
                                   if (e.target.checked) {
                                     setSelectedDayRecordIds(prev => [...prev, rec.id]);
@@ -1241,10 +1392,10 @@ export default function TimeRecordsViews({
                                     );
                                   }
                                 }}
-                                className="w-4 h-4 rounded border-slate-300"
+                                className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-slate-900 dark:accent-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed"
                               />
                             </td>
-                            <td className="px-3 py-2 font-sans font-medium text-slate-900">
+                            <td className="px-3 py-2 font-sans font-medium text-slate-900 dark:text-white">
                               {formatDateDisplay(dayItem.date, company.dateFormat)}
                               {rIdx === 0 && (
                                 <button
@@ -1253,13 +1404,13 @@ export default function TimeRecordsViews({
                                     currentDayEmployee &&
                                     openAddEntryDialog(currentDayEmployee.id, dayItem.date)
                                   }
-                                  className="ml-2 text-indigo-600 hover:underline font-semibold text-[11px]"
+                                  className="ml-2 text-indigo-600 dark:text-indigo-400 hover:underline font-semibold text-[11px] print:hidden"
                                 >
                                   add
                                 </button>
                               )}
                               {rec.recordType !== 'Work' && (
-                                <span className="ml-1.5 text-[11px] text-slate-500">
+                                <span className="ml-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                                   ({rec.recordType === 'Absence' ? rec.absenceType : 'Adjustment'})
                                 </span>
                               )}
@@ -1288,47 +1439,43 @@ export default function TimeRecordsViews({
                             <td className="px-3 py-2 text-right">
                               {formatHours(absTotal, company.timeTotalsFormat)}
                             </td>
-                            <td className="px-3 py-2 text-right font-bold text-slate-900">
+                            <td className="px-3 py-2 text-right font-bold text-slate-900 dark:text-white">
                               {formatHours(ev.paidHours, company.timeTotalsFormat)}
                             </td>
                             <td className="px-3 py-2 text-right">
                               {formatHours(ev.unpaidHours, company.timeTotalsFormat)}
                             </td>
-                            <td className="px-3 py-2 text-right font-bold text-slate-900">
+                            <td className="px-3 py-2 text-right font-bold text-slate-900 dark:text-white">
                               {formatHours(ev.totalHours, company.timeTotalsFormat)}
                             </td>
-                            <td className="px-3 py-2 text-right">
+                            <td className="px-3 py-2 text-right print:hidden">
                               <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={locked}
-                                  onClick={() => openEditModal(rec)}
-                                  title={
-                                    locked
-                                      ? 'Fully approved records are locked — unapprove to edit.'
-                                      : 'Edit record'
-                                  }
-                                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed"
-                                >
-                                  {locked ? (
-                                    <Lock className="w-3.5 h-3.5 text-slate-400" />
-                                  ) : (
-                                    <Edit2 className="w-3.5 h-3.5" />
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={locked}
-                                  onClick={() => handleDeleteSingle(rec)}
-                                  title={
-                                    locked
-                                      ? 'Fully approved records are locked — unapprove to edit.'
-                                      : 'Delete record'
-                                  }
-                                  className="p-1 text-red-600 hover:text-red-800 disabled:opacity-40 disabled:cursor-not-allowed"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                <span title={lockTooltip}>
+                                  <button
+                                    type="button"
+                                    disabled={locked}
+                                    onClick={() => openEditModal(rec)}
+                                    title={lockTooltip || 'Edit record'}
+                                    className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed"
+                                  >
+                                    {locked ? (
+                                      <Lock className="w-3.5 h-3.5 text-slate-400" />
+                                    ) : (
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                </span>
+                                <span title={lockTooltip}>
+                                  <button
+                                    type="button"
+                                    disabled={locked}
+                                    onClick={() => handleDeleteSingle(rec)}
+                                    title={lockTooltip || 'Delete record'}
+                                    className="p-1.5 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-40 disabled:cursor-not-allowed"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </span>
                               </div>
                             </td>
                           </tr>
@@ -1336,8 +1483,8 @@ export default function TimeRecordsViews({
                       });
                     })}
 
-                    {/* Blue Total Row under each week (Part D3) */}
-                    <tr className="bg-blue-50 text-blue-950 font-bold border-t border-b border-blue-200">
+                    {/* Highlighted Total Row under each week (Part D3) */}
+                    <tr className="bg-indigo-50/80 dark:bg-indigo-950/40 text-indigo-950 dark:text-indigo-200 font-bold border-y border-indigo-200/80 dark:border-indigo-900/60">
                       <td className="px-3 py-2.5"></td>
                       <td colSpan={3} className="px-3 py-2.5 font-sans">
                         Week Total (starting {formatDateDisplay(week.weekStart, company.dateFormat)})
@@ -1366,13 +1513,13 @@ export default function TimeRecordsViews({
                       <td className="px-3 py-2.5 text-right">
                         {formatHours(week.weekSummary.totalHours, company.timeTotalsFormat)}
                       </td>
-                      <td className="px-3 py-2.5"></td>
+                      <td className="px-3 py-2.5 print:hidden"></td>
                     </tr>
                   </React.Fragment>
                 ))}
 
                 {/* Period Total Row for Day View */}
-                <tr className="bg-slate-900 text-white font-bold">
+                <tr className="bg-slate-900 dark:bg-slate-950 text-white font-bold">
                   <td className="px-3 py-3"></td>
                   <td colSpan={3} className="px-3 py-3 font-sans">
                     Selected Range Total ({currentDayEmployee?.fullName})
@@ -1402,7 +1549,7 @@ export default function TimeRecordsViews({
                   <td className="px-3 py-3 text-right">
                     {formatHours(dayViewOverallSummary.totalHours, company.timeTotalsFormat)}
                   </td>
-                  <td className="px-3 py-3"></td>
+                  <td className="px-3 py-3 print:hidden"></td>
                 </tr>
               </tbody>
             </table>
@@ -1415,35 +1562,42 @@ export default function TimeRecordsViews({
          ===================================================================== */}
       {showAddEntry && (
         <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setShowAddEntry(false)}
         >
           <div
-            className="bg-white rounded-xl max-w-lg w-full p-6 border border-slate-200 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-w-lg w-full p-5 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto"
             onClick={e => e.stopPropagation()}
           >
+            <div className="sm:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto -mt-1 mb-2" />
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">Add Work Entry</h3>
-              <button onClick={() => setShowAddEntry(false)} className="text-slate-400 hover:text-slate-600">
+              <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                Add Work Entry
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddEntry(false)}
+                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             {entryError && (
-              <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-700 rounded-lg">
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 rounded-xl">
                 {entryError}
               </div>
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Department
                 </label>
                 <select
                   value={entryDeptId}
                   onChange={e => setEntryDeptId(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                  className={inputClass}
                 >
                   <option value="ALL">All Departments</option>
                   {departments.map(d => (
@@ -1455,20 +1609,22 @@ export default function TimeRecordsViews({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Date</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Date
+                </label>
                 <input
                   type="date"
                   value={entryDate}
                   onChange={e => setEntryDate(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  className={inputClass}
                 />
               </div>
             </div>
 
             {/* Employee Checklist (multi-select, active non-archived only) */}
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-semibold text-slate-700">
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
                   Employees (select one or more)
                 </label>
                 <button
@@ -1483,18 +1639,18 @@ export default function TimeRecordsViews({
                       setEntryUserIds(visible.map(u => u.id));
                     }
                   }}
-                  className="text-[11px] font-semibold text-indigo-600 hover:underline"
+                  className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                 >
                   Select / Deselect All
                 </button>
               </div>
-              <div className="max-h-36 overflow-y-auto border border-slate-200 rounded-lg p-2 space-y-1 bg-slate-50">
+              <div className="max-h-36 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-xl p-2 space-y-1 bg-slate-50/80 dark:bg-slate-950/60">
                 {activeUsers
                   .filter(u => entryDeptId === 'ALL' || u.departmentId === entryDeptId)
                   .map(u => (
                     <label
                       key={u.id}
-                      className="flex items-center gap-2 text-xs text-slate-800 px-2 py-1 rounded hover:bg-white cursor-pointer"
+                      className="flex items-center gap-2.5 text-xs text-slate-800 dark:text-slate-200 px-2.5 py-1.5 rounded-lg hover:bg-white dark:hover:bg-slate-900 cursor-pointer"
                     >
                       <input
                         type="checkbox"
@@ -1506,10 +1662,10 @@ export default function TimeRecordsViews({
                             setEntryUserIds(prev => prev.filter(id => id !== u.id));
                           }
                         }}
-                        className="w-4 h-4 rounded border-slate-300"
+                        className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-slate-900 dark:accent-indigo-500"
                       />
                       <span className="font-medium">{u.fullName}</span>
-                      <span className="text-slate-400">({u.username})</span>
+                      <span className="text-slate-400 font-mono">({u.username})</span>
                     </label>
                   ))}
               </div>
@@ -1517,66 +1673,72 @@ export default function TimeRecordsViews({
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Clock In</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Clock In
+                </label>
                 <input
                   type="time"
                   value={entryTimeIn}
                   onChange={e => setEntryTimeIn(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
+                  className={`${inputClass} font-mono tabular-nums`}
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Clock Out</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Clock Out
+                </label>
                 <input
                   type="time"
                   value={entryTimeOut}
                   disabled={entryWorkingNow}
                   onChange={e => setEntryTimeOut(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-sm border border-slate-300 rounded-lg disabled:opacity-50"
+                  className={`${inputClass} font-mono tabular-nums disabled:opacity-50`}
                 />
               </div>
             </div>
 
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
                 checked={entryWorkingNow}
                 onChange={e => setEntryWorkingNow(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300"
+                className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-slate-900 dark:accent-indigo-500"
               />
               <span>Working Now (leave Out open)</span>
             </label>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Comment</label>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Comment
+              </label>
               <input
                 type="text"
                 value={entryComment}
                 onChange={e => setEntryComment(e.target.value)}
                 placeholder="Optional shift comment..."
-                className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                className={inputClass}
               />
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => setShowAddEntry(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg"
+                className="min-h-[40px] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-xl"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={() => handleSaveEntry(true)}
-                className="px-4 py-2 text-xs font-semibold text-slate-900 bg-slate-200 hover:bg-slate-300 rounded-lg"
+                className="min-h-[40px] px-4 py-2 text-xs font-semibold text-slate-900 dark:text-white bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 rounded-xl transition-colors"
               >
                 Add &amp; Next
               </button>
               <button
                 type="button"
                 onClick={() => handleSaveEntry(false)}
-                className="px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                className="min-h-[40px] px-5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-xl transition-colors"
               >
                 Add
               </button>
@@ -1590,36 +1752,43 @@ export default function TimeRecordsViews({
          ===================================================================== */}
       {showAddAbsence && (
         <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setShowAddAbsence(false)}
         >
           <div
-            className="bg-white rounded-xl max-w-lg w-full p-6 border border-slate-200 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-w-lg w-full p-5 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto"
             onClick={e => e.stopPropagation()}
           >
+            <div className="sm:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto -mt-1 mb-2" />
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">Add Absence</h3>
-              <button onClick={() => setShowAddAbsence(false)} className="text-slate-400 hover:text-slate-600">
+              <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                Add Absence
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddAbsence(false)}
+                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             {absError && (
-              <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-700 rounded-lg">
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 rounded-xl">
                 {absError}
               </div>
             )}
 
             <form onSubmit={handleSaveAbsence} className="space-y-4">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Department
                   </label>
                   <select
                     value={absDeptId}
                     onChange={e => setAbsDeptId(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    className={inputClass}
                   >
                     <option value="ALL">All Departments</option>
                     {departments.map(d => (
@@ -1630,27 +1799,29 @@ export default function TimeRecordsViews({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Date</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Date
+                  </label>
                   <input
                     type="date"
                     value={absDate}
                     onChange={e => setAbsDate(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    className={inputClass}
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                   Employee Checklist
                 </label>
-                <div className="max-h-36 overflow-y-auto border border-slate-200 rounded-lg p-2 space-y-1 bg-slate-50">
+                <div className="max-h-36 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-xl p-2 space-y-1 bg-slate-50/80 dark:bg-slate-950/60">
                   {activeUsers
                     .filter(u => absDeptId === 'ALL' || u.departmentId === absDeptId)
                     .map(u => (
                       <label
                         key={u.id}
-                        className="flex items-center gap-2 text-xs text-slate-800 px-2 py-1 rounded hover:bg-white cursor-pointer"
+                        className="flex items-center gap-2.5 text-xs text-slate-800 dark:text-slate-200 px-2.5 py-1.5 rounded-lg hover:bg-white dark:hover:bg-slate-900 cursor-pointer"
                       >
                         <input
                           type="checkbox"
@@ -1662,7 +1833,7 @@ export default function TimeRecordsViews({
                               setAbsUserIds(prev => prev.filter(id => id !== u.id));
                             }
                           }}
-                          className="w-4 h-4 rounded border-slate-300"
+                          className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-slate-900 dark:accent-indigo-500"
                         />
                         <span className="font-medium">{u.fullName}</span>
                       </label>
@@ -1672,43 +1843,52 @@ export default function TimeRecordsViews({
 
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Absence Type
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Absence / PTO Type
                   </label>
                   <select
                     value={absType}
                     onChange={e => {
-                      const nextType = e.target.value as AbsenceType;
-                      setAbsType(nextType);
-                      setAbsIsPaid(nextType !== 'Unpaid Leave');
+                      const nextName = e.target.value as AbsenceType;
+                      setAbsType(nextName);
+                      const matched = ptoTypes.find(t => t.name === nextName);
+                      setAbsPtoTypeId(matched?.id || '');
+                      setAbsIsPaid(matched ? matched.paidDefault : nextName !== 'Unpaid Leave');
+                      setAbsRequiresOverride(false);
+                      setAbsAdminOverride(false);
                     }}
-                    className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    className={inputClass}
                   >
-                    {ABSENCE_TYPES.map(t => (
-                      <option key={t} value={t}>
-                        {t}
+                    {ptoTypes.map(t => (
+                      <option key={t.id} value={t.name}>
+                        {t.name}
                       </option>
                     ))}
+                    {!ptoTypes.some(t => t.name === 'Unpaid Leave') && (
+                      <option value="Unpaid Leave">Unpaid Leave</option>
+                    )}
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Hours</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Hours
+                  </label>
                   <input
                     type="number"
                     step="0.25"
                     value={absHours}
                     onChange={e => setAbsHours(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    className={`${inputClass} font-mono tabular-nums`}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Paid / Unpaid
                   </label>
                   <select
                     value={absIsPaid ? 'Paid' : 'Unpaid'}
                     onChange={e => setAbsIsPaid(e.target.value === 'Paid')}
-                    className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    className={inputClass}
                   >
                     <option value="Paid">Paid</option>
                     <option value="Unpaid">Unpaid</option>
@@ -1716,28 +1896,49 @@ export default function TimeRecordsViews({
                 </div>
               </div>
 
+              {currentUser.role === 'Admin' && (absRequiresOverride || absAdminOverride) && (
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={absAdminOverride}
+                    onChange={e => setAbsAdminOverride(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 rounded border-amber-400 accent-amber-600"
+                  />
+                  <span>
+                    <strong className="font-bold block">
+                      Admin Override: Allow negative PTO balance
+                    </strong>
+                    <span>
+                      Explicitly permit this absence to bring the employee&apos;s PTO balance below 0.00 hrs (recorded on the entry).
+                    </span>
+                  </span>
+                </label>
+              )}
+
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Comment</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Comment
+                </label>
                 <input
                   type="text"
                   value={absComment}
                   onChange={e => setAbsComment(e.target.value)}
                   placeholder="Optional comment..."
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  className={inputClass}
                 />
               </div>
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setShowAddAbsence(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg"
+                  className="min-h-[40px] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-xl"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                  className="min-h-[40px] px-5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-xl"
                 >
                   Add
                 </button>
@@ -1752,33 +1953,42 @@ export default function TimeRecordsViews({
          ===================================================================== */}
       {showAddAdjustment && (
         <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setShowAddAdjustment(false)}
         >
           <div
-            className="bg-white rounded-xl max-w-md w-full p-6 border border-slate-200 shadow-xl space-y-4"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-w-md w-full p-5 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
           >
+            <div className="sm:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto -mt-1 mb-2" />
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">Add Adjustment</h3>
-              <button onClick={() => setShowAddAdjustment(false)} className="text-slate-400 hover:text-slate-600">
+              <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                Add Adjustment
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddAdjustment(false)}
+                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             {adjError && (
-              <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-700 rounded-lg">
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 rounded-xl">
                 {adjError}
               </div>
             )}
 
-            <form onSubmit={handleSaveAdjustment} className="space-y-3">
+            <form onSubmit={handleSaveAdjustment} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Employee</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Employee
+                </label>
                 <select
                   value={adjUserId}
                   onChange={e => setAdjUserId(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                  className={inputClass}
                 >
                   {activeUsers.map(u => (
                     <option key={u.id} value={u.id}>
@@ -1789,74 +1999,82 @@ export default function TimeRecordsViews({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Date</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Date
+                </label>
                 <input
                   type="date"
                   value={adjDate}
                   onChange={e => setAdjDate(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  className={inputClass}
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-3 gap-2.5">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Type</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Type
+                  </label>
                   <select
                     value={adjType}
                     onChange={e => setAdjType(e.target.value as AdjustmentType)}
-                    className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    className={inputClass}
                   >
                     <option value="Hours">Hours</option>
                     <option value="Amount">Amount</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Operation
                   </label>
                   <select
                     value={adjOp}
                     onChange={e => setAdjOp(e.target.value as AdjustmentOperation)}
-                    className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    className={inputClass}
                   >
                     <option value="Addition">Addition</option>
                     <option value="Deduction">Deduction</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Value</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Value
+                  </label>
                   <input
                     type="number"
                     step="0.01"
                     value={adjValue}
                     onChange={e => setAdjValue(e.target.value)}
-                    className="w-full min-h-[38px] px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    className={`${inputClass} font-mono tabular-nums`}
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Comment</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Comment
+                </label>
                 <input
                   type="text"
                   value={adjComment}
                   onChange={e => setAdjComment(e.target.value)}
                   placeholder="Reason for adjustment..."
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  className={inputClass}
                 />
               </div>
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setShowAddAdjustment(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg"
+                  className="min-h-[40px] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-xl"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+                  className="min-h-[40px] px-5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 rounded-xl"
                 >
                   Add
                 </button>
@@ -1871,36 +2089,43 @@ export default function TimeRecordsViews({
          ===================================================================== */}
       {editingRecord && (
         <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setEditingRecord(null)}
         >
           <div
-            className="bg-white rounded-xl max-w-md w-full p-6 border border-slate-200 shadow-xl space-y-4"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-w-md w-full p-5 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
           >
+            <div className="sm:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto -mt-1 mb-2" />
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">
+              <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
                 Edit {editingRecord.recordType} Record
               </h3>
-              <button onClick={() => setEditingRecord(null)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setEditingRecord(null)}
+                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             {editError && (
-              <div className="p-3 bg-red-50 border border-red-200 text-xs text-red-700 rounded-lg">
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 rounded-xl">
                 {editError}
               </div>
             )}
 
-            <form onSubmit={handleSaveEdit} className="space-y-3">
+            <form onSubmit={handleSaveEdit} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Date</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Date
+                </label>
                 <input
                   type="date"
                   value={editDate}
                   onChange={e => setEditDate(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  className={inputClass}
                 />
               </div>
 
@@ -1908,18 +2133,18 @@ export default function TimeRecordsViews({
                 <>
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Clock In
                       </label>
                       <input
                         type="time"
                         value={editTimeIn}
                         onChange={e => setEditTimeIn(e.target.value)}
-                        className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        className={`${inputClass} font-mono tabular-nums`}
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Clock Out
                       </label>
                       <input
@@ -1927,16 +2152,16 @@ export default function TimeRecordsViews({
                         value={editTimeOut}
                         disabled={editWorkingNow}
                         onChange={e => setEditTimeOut(e.target.value)}
-                        className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg disabled:opacity-50"
+                        className={`${inputClass} font-mono tabular-nums disabled:opacity-50`}
                       />
                     </div>
                   </div>
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={editWorkingNow}
                       onChange={e => setEditWorkingNow(e.target.checked)}
-                      className="w-4 h-4 rounded border-slate-300"
+                      className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-slate-900 dark:accent-indigo-500"
                     />
                     <span>Working Now</span>
                   </label>
@@ -1944,13 +2169,15 @@ export default function TimeRecordsViews({
               )}
 
               {editingRecord.recordType === 'Absence' && (
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-2.5">
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Type</label>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Type
+                    </label>
                     <select
                       value={editAbsType}
                       onChange={e => setEditAbsType(e.target.value as AbsenceType)}
-                      className="w-full min-h-[38px] px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                      className={inputClass}
                     >
                       {ABSENCE_TYPES.map(t => (
                         <option key={t} value={t}>
@@ -1960,21 +2187,25 @@ export default function TimeRecordsViews({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Hours</label>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Hours
+                    </label>
                     <input
                       type="number"
                       step="0.25"
                       value={editAbsHours}
                       onChange={e => setEditAbsHours(e.target.value)}
-                      className="w-full min-h-[38px] px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      className={`${inputClass} font-mono tabular-nums`}
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Paid</label>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Paid
+                    </label>
                     <select
                       value={editAbsPaid ? 'Paid' : 'Unpaid'}
                       onChange={e => setEditAbsPaid(e.target.value === 'Paid')}
-                      className="w-full min-h-[38px] px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                      className={inputClass}
                     >
                       <option value="Paid">Paid</option>
                       <option value="Unpaid">Unpaid</option>
@@ -1984,63 +2215,71 @@ export default function TimeRecordsViews({
               )}
 
               {editingRecord.recordType === 'Adjustment' && (
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-2.5">
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Type</label>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Type
+                    </label>
                     <select
                       value={editAdjType}
                       onChange={e => setEditAdjType(e.target.value as AdjustmentType)}
-                      className="w-full min-h-[38px] px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                      className={inputClass}
                     >
                       <option value="Hours">Hours</option>
                       <option value="Amount">Amount</option>
                     </select>
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Op</label>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Op
+                    </label>
                     <select
                       value={editAdjOp}
                       onChange={e => setEditAdjOp(e.target.value as AdjustmentOperation)}
-                      className="w-full min-h-[38px] px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                      className={inputClass}
                     >
                       <option value="Addition">Addition</option>
                       <option value="Deduction">Deduction</option>
                     </select>
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Value</label>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Value
+                    </label>
                     <input
                       type="number"
                       step="0.01"
                       value={editAdjVal}
                       onChange={e => setEditAdjVal(e.target.value)}
-                      className="w-full min-h-[38px] px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      className={`${inputClass} font-mono tabular-nums`}
                     />
                   </div>
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Comment</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Comment
+                </label>
                 <input
                   type="text"
                   value={editComment}
                   onChange={e => setEditComment(e.target.value)}
-                  className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  className={inputClass}
                 />
               </div>
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2.5 pt-2">
                 <button
                   type="button"
                   onClick={() => setEditingRecord(null)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg"
+                  className="min-h-[40px] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-xl"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-slate-900 rounded-lg"
+                  className="min-h-[40px] px-5 py-2 text-xs font-bold text-white bg-slate-900 dark:bg-indigo-600 rounded-xl"
                 >
                   Save Changes
                 </button>
@@ -2055,30 +2294,36 @@ export default function TimeRecordsViews({
          ===================================================================== */}
       {showImportModal && (
         <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setShowImportModal(false)}
         >
           <div
-            className="bg-white rounded-xl max-w-lg w-full p-6 border border-slate-200 shadow-xl space-y-4"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-w-lg w-full p-5 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
           >
+            <div className="sm:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto -mt-1 mb-2" />
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">
+              <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
                 Import Work Entries (Excel / CSV)
               </h3>
-              <button onClick={() => setShowImportModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <p className="text-xs text-slate-600">
-              Upload a CSV or Excel (<code>.xlsx</code>) file with columns:{' '}
-              <strong>Name, Date, In, Out</strong>. Valid rows are imported immediately; any rows
-              with errors will be listed below in plain language.
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Upload a CSV or Excel (<code className="font-mono">.xlsx</code>) file with columns:{' '}
+              <strong className="text-slate-900 dark:text-white">Name, Date, In, Out</strong>. Valid
+              rows are imported immediately; any rows with errors will be listed below in plain
+              language.
             </p>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-              <label className="flex-1 px-4 py-2.5 border border-dashed border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer text-center">
+              <label className="flex-1 min-h-[44px] px-4 py-2.5 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer flex items-center justify-center transition-colors">
                 <span>Choose CSV / Excel File...</span>
                 <input
                   type="file"
@@ -2090,20 +2335,20 @@ export default function TimeRecordsViews({
               <button
                 type="button"
                 onClick={runSampleImportTest}
-                className="px-3.5 py-2.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg whitespace-nowrap"
+                className="min-h-[44px] px-4 py-2.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-950/80 rounded-xl whitespace-nowrap transition-colors"
               >
                 Test Import (3 Valid + 1 Bad Row)
               </button>
             </div>
 
             {importReport && (
-              <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-2 text-xs">
-                <div className="font-bold text-slate-900">
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 space-y-2 text-xs">
+                <div className="font-bold text-slate-900 dark:text-white">
                   Import Report: {importReport.importedCount} row(s) imported successfully,{' '}
                   {importReport.failedRows.length} row(s) skipped.
                 </div>
                 {importReport.failedRows.length > 0 && (
-                  <ul className="space-y-1 text-red-700 list-disc pl-4">
+                  <ul className="space-y-1 text-red-700 dark:text-red-300 list-disc pl-4">
                     {importReport.failedRows.map((err, i) => (
                       <li key={i}>
                         <strong>Row {err.rowNumber}:</strong> {err.reason}
@@ -2118,7 +2363,7 @@ export default function TimeRecordsViews({
               <button
                 type="button"
                 onClick={() => setShowImportModal(false)}
-                className="px-4 py-2 text-xs font-bold text-white bg-slate-900 rounded-lg"
+                className="min-h-[40px] px-5 py-2 text-xs font-bold text-white bg-slate-900 dark:bg-indigo-600 rounded-xl"
               >
                 Done
               </button>

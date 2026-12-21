@@ -27,10 +27,12 @@
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@types/express": "^5.0.6",
     "@types/node": "^22.14.0",
     "@types/react-signature-canvas": "^1.0.7",
     "autoprefixer": "^10.4.21",
+    "eslint": "^10.17.0",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",

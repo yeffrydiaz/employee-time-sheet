@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import url('https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&display=swap');
 @custom-variant dark (&:where(.dark, .dark *));
 
 @variant pdf {
@@ -8,35 +7,27 @@
   }
 }
 
-.font-signature {
-  font-family: 'Caveat', 'Brush Script MT', 'Dancing Script', cursive, sans-serif;
-}
-
-body {
-  background-color: #f9fafb;
-}
-
-.dark body {
-  background-color: #0b0f19;
-}
-
 @theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
   --color-black: #000000;
   --color-white: #ffffff;
   --color-transparent: transparent;
   --color-current: currentColor;
 
-  --color-gray-50: #f9fafb;
-  --color-gray-100: #f3f4f6;
-  --color-gray-200: #e5e7eb;
-  --color-gray-300: #d1d5db;
-  --color-gray-400: #9ca3af;
-  --color-gray-500: #6b7280;
-  --color-gray-600: #4b5563;
-  --color-gray-700: #374151;
-  --color-gray-800: #1f2937;
-  --color-gray-900: #111827;
-  
+  --color-gray-50: #f8fafc;
+  --color-gray-100: #f1f5f9;
+  --color-gray-200: #e2e8f0;
+  --color-gray-300: #cbd5e1;
+  --color-gray-400: #94a3b8;
+  --color-gray-500: #64748b;
+  --color-gray-600: #475569;
+  --color-gray-700: #334155;
+  --color-gray-800: #1e293b;
+  --color-gray-900: #0f172a;
+
   --color-indigo-50: #eef2ff;
   --color-indigo-100: #e0e7ff;
   --color-indigo-200: #c7d2fe;
@@ -81,14 +72,119 @@ body {
   --color-emerald-800: #065f46;
   --color-emerald-900: #064e3b;
 
-  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
-  --shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.1), 0 1px 2px -1px rgba(0, 0, 0, 0.1);
-  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.1);
-  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1);
-  --shadow-xl: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
-  --shadow-2xl: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
-  --shadow-inner: inset 0 2px 4px 0 rgba(0, 0, 0, 0.05);
+  --shadow-sm: 0 1px 2px 0 rgba(15, 23, 42, 0.04);
+  --shadow: 0 1px 3px 0 rgba(15, 23, 42, 0.07), 0 1px 2px -1px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.08), 0 2px 4px -2px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 12px 24px -4px rgba(15, 23, 42, 0.1), 0 4px 8px -4px rgba(15, 23, 42, 0.05);
+  --shadow-xl: 0 20px 32px -8px rgba(15, 23, 42, 0.14), 0 8px 12px -6px rgba(15, 23, 42, 0.06);
+  --shadow-2xl: 0 28px 56px -12px rgba(15, 23, 42, 0.24);
+  --shadow-inner: inset 0 2px 4px 0 rgba(15, 23, 42, 0.04);
   --shadow-none: 0 0 #0000;
+}
+
+html {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+.dark body {
+  background-color: #090d16;
+  color: #f1f5f9;
+  letter-spacing: 0.005em;
+}
+
+.font-signature {
+  font-family: 'Caveat', 'Brush Script MT', 'Dancing Script', cursive, sans-serif;
+}
+
+/* Subtle architectural workspace background mesh */
+.app-canvas-bg {
+  background-color: #f8fafc;
+  background-image:
+    radial-gradient(at 0% 0%, rgba(79, 70, 229, 0.055) 0px, transparent 48%),
+    radial-gradient(at 100% 0%, rgba(16, 185, 129, 0.04) 0px, transparent 42%);
+}
+
+.dark .app-canvas-bg {
+  background-color: #090d16;
+  background-image:
+    radial-gradient(at 0% 0%, rgba(99, 102, 241, 0.11) 0px, transparent 50%),
+    radial-gradient(at 100% 0%, rgba(16, 185, 129, 0.06) 0px, transparent 45%);
+}
+
+/* Hide scrollbar for horizontal pill carousels while keeping touch scroll */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Refined custom scrollbars on desktop */
+@media (min-width: 768px) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.4);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 116, 139, 0.6);
+  }
+  .dark ::-webkit-scrollbar-thumb {
+    background: rgba(71, 85, 105, 0.55);
+  }
+  .dark ::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 116, 139, 0.8);
+  }
+}
+
+@keyframes fadeInSlide {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeInSlide 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Clean hairline inset ring for Today's row (no asymmetric border-l-4 stripe) */
+.today-row-glow {
+  position: relative;
+  z-index: 10;
+  box-shadow: inset 0 0 0 1.5px rgba(79, 70, 229, 0.55);
+}
+
+.dark .today-row-glow {
+  box-shadow: inset 0 0 0 1.5px rgba(129, 140, 248, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 @media print {
@@ -97,8 +193,9 @@ body {
     margin: 8mm 10mm;
   }
   
-  html, body {
+  html, body, .app-canvas-bg {
     background: #ffffff !important;
+    background-image: none !important;
     color: #0f172a !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
@@ -168,6 +265,11 @@ body {
   input::placeholder {
     color: transparent !important;
   }
+
+  .today-row-glow {
+    animation: none !important;
+    box-shadow: none !important;
+  }
 }
 
 /* Apply the same hiding logic for pdf-mode */
@@ -191,6 +293,11 @@ body {
   color: transparent !important;
 }
 
+.pdf-mode .today-row-glow {
+  animation: none !important;
+  box-shadow: none !important;
+}
+
 .grecaptcha-badge { 
   visibility: hidden;
 }
@@ -198,7 +305,7 @@ body {
 /* Time inputs: Monospaced font & optimized character spacing to ensure full visibility without truncation */
 input[type="time"].mobile-time-input,
 .time-input-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
+  font-family: var(--font-mono) !important;
   font-variant-numeric: tabular-nums !important;
   letter-spacing: -0.02em !important;
   box-sizing: border-box !important;
@@ -247,7 +354,7 @@ input[type="time"].mobile-time-input,
     appearance: none !important;
     padding-left: 0px !important;
     padding-right: 0px !important;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
+    font-family: var(--font-mono) !important;
     font-variant-numeric: tabular-nums !important;
     letter-spacing: -0.015em !important;
     width: 100% !important;
@@ -275,44 +382,3 @@ input[type="time"].mobile-time-input,
     font-family: inherit !important;
   }
 }
-
-@keyframes todayRowGlow {
-  0%, 100% {
-    box-shadow: inset 0 0 0 1.5px rgba(79, 70, 229, 0.6), 0 0 12px rgba(79, 70, 229, 0.22);
-  }
-  50% {
-    box-shadow: inset 0 0 0 2px rgba(99, 102, 241, 0.95), 0 0 22px rgba(79, 70, 229, 0.45);
-  }
-}
-
-@keyframes todayRowGlowDark {
-  0%, 100% {
-    box-shadow: inset 0 0 0 1.5px rgba(129, 140, 248, 0.6), 0 0 14px rgba(99, 102, 241, 0.28);
-  }
-  50% {
-    box-shadow: inset 0 0 0 2px rgba(165, 180, 252, 0.95), 0 0 24px rgba(129, 140, 248, 0.5);
-  }
-}
-
-.today-row-glow {
-  position: relative;
-  z-index: 10;
-  animation: todayRowGlow 2.8s ease-in-out infinite;
-}
-
-.dark .today-row-glow {
-  animation: todayRowGlowDark 2.8s ease-in-out infinite;
-}
-
-.pdf-mode .today-row-glow {
-  animation: none !important;
-  box-shadow: none !important;
-}
-
-@media print {
-  .today-row-glow {
-    animation: none !important;
-    box-shadow: none !important;
-  }
-}
-

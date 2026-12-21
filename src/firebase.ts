@@ -1,22 +1,33 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
+} from 'firebase/auth';
 import {
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   memoryLocalCache,
   setLogLevel,
   collection,
   doc,
   setDoc,
+  getDocFromServer,
   getDocs,
   serverTimestamp,
   query,
   where,
   disableNetwork,
   enableNetwork,
+  type Firestore,
 } from 'firebase/firestore';
+import appletFirebaseConfig from '../firebase-applet-config.json';
 
-const rawApiKey = import.meta.env.VITE_FIREBASE_API_KEY || '';
-const rawProjectId = import.meta.env.VITE_FIREBASE_PROJECT_ID || '';
+const rawApiKey = appletFirebaseConfig.apiKey || import.meta.env.VITE_FIREBASE_API_KEY || '';
+const rawProjectId = appletFirebaseConfig.projectId || import.meta.env.VITE_FIREBASE_PROJECT_ID || '';
 
 export const isFirebaseConfigured = Boolean(
   rawApiKey &&
@@ -25,43 +36,211 @@ export const isFirebaseConfigured = Boolean(
     rawProjectId !== 'demo-timesheet-project'
 );
 
-const firebaseConfig = {
-  projectId: rawProjectId || 'demo-timesheet-project',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:000000000000:web:000000000000',
-  apiKey: rawApiKey || 'AIzaSyDemoPlaceholderKeyForLocalDev00000',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'demo-timesheet-project.firebaseapp.com',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || 'demo-timesheet-project.appspot.com',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '000000000000',
+export const firebaseConfig = {
+  projectId: rawProjectId,
+  appId: appletFirebaseConfig.appId || import.meta.env.VITE_FIREBASE_APP_ID || '',
+  apiKey: rawApiKey,
+  authDomain: appletFirebaseConfig.authDomain || import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+  storageBucket: appletFirebaseConfig.storageBucket || import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+  messagingSenderId:
+    appletFirebaseConfig.messagingSenderId || import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+  firestoreDatabaseId:
+    appletFirebaseConfig.firestoreDatabaseId || import.meta.env.VITE_FIREBASE_DATABASE_ID || '(default)',
 };
 
-const app = initializeApp(firebaseConfig);
+export const app = initializeApp({
+  projectId: firebaseConfig.projectId,
+  appId: firebaseConfig.appId,
+  apiKey: firebaseConfig.apiKey,
+  authDomain: firebaseConfig.authDomain,
+  storageBucket: firebaseConfig.storageBucket,
+  messagingSenderId: firebaseConfig.messagingSenderId,
+});
+
 export const auth = getAuth(app);
 
-const dbId = import.meta.env.VITE_FIREBASE_DATABASE_ID;
-// Use memoryLocalCache to prevent stale/bloated IndexedDB write queues from replaying and exhausting write bandwidth
-export const db = initializeFirestore(
-  app,
-  { localCache: memoryLocalCache() },
-  dbId && dbId !== 'default' ? dbId : undefined
-);
+// Default to persistent local auth across refreshes
+setPersistence(auth, browserLocalPersistence).catch(() => {});
 
-// Suppress verbose internal Firestore stream retry noise when rate-limited
+export async function applyAuthPersistence(rememberMe: boolean): Promise<void> {
+  try {
+    await setPersistence(
+      auth,
+      rememberMe ? browserLocalPersistence : browserSessionPersistence
+    );
+  } catch {
+    // Fallback gracefully in restricted environments
+  }
+}
+
+const resolvedDbId =
+  firebaseConfig.firestoreDatabaseId &&
+  firebaseConfig.firestoreDatabaseId !== '(default)' &&
+  firebaseConfig.firestoreDatabaseId !== 'default'
+    ? firebaseConfig.firestoreDatabaseId
+    : undefined;
+
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      resolvedDbId
+    );
+  } catch {
+    return initializeFirestore(app, { localCache: memoryLocalCache() }, resolvedDbId);
+  }
+}
+
+export const db = createFirestoreInstance();
+
 try {
-  setLogLevel('silent');
+  setLogLevel('error');
 } catch {}
 
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // ============================================================================
-// EXPONENTIAL BACKOFF, DEDUPLICATION & WRITE RATE-LIMITER FOR FIRESTORE
+// STRUCTURED FIRESTORE ERROR HANDLING & STARTUP CONNECTION VERIFICATION
+// ============================================================================
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+    tenantId: string | null | undefined;
+    providerInfo: {
+      providerId: string;
+      displayName: string | null;
+      email: string | null;
+      photoUrl: string | null;
+    }[];
+  };
+}
+
+export function formatFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): FirestoreErrorInfo {
+  return {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData.map(provider => ({
+          providerId: provider.providerId,
+          displayName: provider.displayName,
+          email: provider.email,
+          photoUrl: provider.photoURL,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo = formatFirestoreError(error, operationType, path);
+  console.error('Firestore Error:', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export function getFriendlyFirebaseError(error: unknown, fallback = 'An unexpected error occurred.'): string {
+  const code = (error as { code?: string })?.code || '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+
+  if (code === 'auth/email-already-in-use' || msg.includes('email-already-in-use')) {
+    return 'An account with this email already exists. Please sign in or use Forgot Password.';
+  }
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found' ||
+    msg.includes('invalid-credential')
+  ) {
+    return 'Invalid email or password. Please check your credentials and try again.';
+  }
+  if (code === 'auth/invalid-email') {
+    return 'Please enter a valid email address.';
+  }
+  if (code === 'auth/weak-password') {
+    return 'Password is too weak. Use at least 8 characters with letters and numbers.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'Too many failed attempts. Please wait a few minutes or reset your password.';
+  }
+  if (code === 'auth/requires-recent-login') {
+    return 'For security, please re-enter your password or sign in again before making this change.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'Email/Password sign-in is not enabled yet in Firebase Console (Authentication → Sign-in method). Please enable it or use Sign in with Google.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Sign-in window was closed before completing.';
+  }
+  if (code === 'auth/network-request-failed' || msg.includes('network')) {
+    return 'Network connection error. Please check your internet connection and retry.';
+  }
+  if (code === 'permission-denied' || msg.includes('Missing or insufficient permissions')) {
+    return 'Permission denied. Your account may not have access to this workspace or action.';
+  }
+  if (code === 'unavailable' || msg.includes('offline')) {
+    return 'Cloud database is temporarily unreachable. Your connection appears offline.';
+  }
+  return fallback;
+}
+
+// Verify Firestore connectivity on startup without failing on expected permission-denied
+async function testConnection() {
+  if (!isFirebaseConfigured) return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration: Firestore client is offline.');
+    }
+  }
+}
+void testConnection();
+
+// ============================================================================
+// STANDALONE LANDING SHEET CLOUD SYNC (PRESERVED & RATE-LIMITED)
 // ============================================================================
 
 const BACKOFF_STORAGE_KEY = 'tsm_firestore_write_backoff_state_v1';
 const SYNC_HASH_PREFIX = 'tsm_firestore_synced_hash_v1_';
-const DEBOUNCE_DELAY_MS = 3500; // Wait 3.5s after user stops typing/editing
-const MIN_WRITE_INTERVAL_MS = 10000; // Max 1 write per 10s per document
-const BASE_BACKOFF_MS = 15000; // 15s initial exponential backoff on resource-exhausted
-const MAX_BACKOFF_MS = 300000; // 5m max backoff ceiling
+const DEBOUNCE_DELAY_MS = 3500;
+const MIN_WRITE_INTERVAL_MS = 10000;
+const BASE_BACKOFF_MS = 15000;
+const MAX_BACKOFF_MS = 300000;
 
 interface BackoffState {
   attempt: number;
@@ -69,13 +248,14 @@ interface BackoffState {
 }
 
 let networkDisabled = false;
-let lastWriteTimestampByDoc: Record<string, number> = {};
-let pendingTimersByDoc: Record<string, number> = {};
+const lastWriteTimestampByDoc: Record<string, number> = {};
+const pendingTimersByDoc: Record<string, number> = {};
 
 function getBackoffState(): BackoffState {
   if (typeof window === 'undefined') return { attempt: 0, cooldownUntil: 0 };
   try {
-    const raw = sessionStorage.getItem(BACKOFF_STORAGE_KEY) || localStorage.getItem(BACKOFF_STORAGE_KEY);
+    const raw =
+      sessionStorage.getItem(BACKOFF_STORAGE_KEY) || localStorage.getItem(BACKOFF_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (typeof parsed.attempt === 'number' && typeof parsed.cooldownUntil === 'number') {
@@ -105,10 +285,8 @@ function recordResourceExhaustedError(): number {
   const expDelay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, nextAttempt - 1));
   const jitter = Math.floor(Math.random() * 3000);
   const delayMs = expDelay + jitter;
-  const cooldownUntil = Date.now() + delayMs;
-  saveBackoffState({ attempt: nextAttempt, cooldownUntil });
+  saveBackoffState({ attempt: nextAttempt, cooldownUntil: Date.now() + delayMs });
 
-  // Halt Firestore's internal WriteStream immediately so it stops hammering the backend
   if (!networkDisabled) {
     networkDisabled = true;
     disableNetwork(db).catch(() => {});
@@ -149,10 +327,6 @@ function isResourceExhaustedOrQuotaError(err: unknown): boolean {
   );
 }
 
-/**
- * Computes a fast deterministic hash of the canonical timesheet payload
- * (ignoring transient fields like `lastModified`) so unchanged data is never re-written.
- */
 export function computeTimesheetContentHash(payload: Record<string, any>): string {
   const canonical = {
     companyName: payload.companyName || '',
@@ -259,7 +433,6 @@ export function scheduleTimesheetCloudSync(params: {
   const currentHash = computeTimesheetContentHash(payload);
   const lastHash = getLastSyncedHash(uid, docId);
 
-  // Skip completely if content has not changed since last cloud sync
   if (currentHash === lastHash) {
     return;
   }
@@ -281,7 +454,6 @@ export function scheduleTimesheetCloudSync(params: {
   pendingTimersByDoc[docId] = window.setTimeout(async () => {
     delete pendingTimersByDoc[docId];
 
-    // Re-verify hash before writing
     const latestHash = computeTimesheetContentHash(payload);
     if (latestHash === getLastSyncedHash(uid, docId)) {
       return;
@@ -289,7 +461,6 @@ export function scheduleTimesheetCloudSync(params: {
 
     const ready = await ensureNetworkEnabledIfReady();
     if (!ready) {
-      // Reschedule after cooldown window
       scheduleTimesheetCloudSync(params);
       return;
     }
@@ -299,12 +470,10 @@ export function scheduleTimesheetCloudSync(params: {
       const timesheetRef = doc(db, 'users', uid, 'timesheets', docId);
       const serializedData = JSON.stringify(payload);
 
-      // Guard against 1MB Firestore document limit in firestore.rules
       if (serializedData.length > 900000) {
         return;
       }
 
-      // Strictly adhere to firestore.rules allowed fields: ['userId', 'companyName', 'weekOf', 'data', 'updatedAt']
       await setDoc(timesheetRef, {
         userId: uid,
         companyName,
@@ -318,10 +487,8 @@ export function scheduleTimesheetCloudSync(params: {
     } catch (err) {
       if (isResourceExhaustedOrQuotaError(err)) {
         recordResourceExhaustedError();
-        // Reschedule write automatically with exponential backoff
         scheduleTimesheetCloudSync(params);
       }
     }
   }, delay);
 }
-

@@ -2,61 +2,740 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     // ===============================================================
-    // Helper Functions
+    // Core Identity & Validation Helpers
     // ===============================================================
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && request.auth.uid is string;
     }
-    
+
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    function hasOnlyAllowedFields(fields) {
-      return request.resource.data.keys().hasOnly(fields);
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        !id.matches('.*[/\\\\].*');
     }
 
-    function isValidStringLength(field, minLen, maxLen) {
-      return request.resource.data[field] is string &&
-             request.resource.data[field].size() >= minLen &&
-             request.resource.data[field].size() <= maxLen;
+    function hasNoForbiddenSecretFields(data) {
+      return !data.keys().hasAny([
+        'password',
+        'passwordHash',
+        'resetToken',
+        'sessionToken'
+      ]);
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalStr(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isOptionalNum(data, field) {
+      return !(field in data) || data[field] is number;
+    }
+
+    function isTimestampOrValid(val) {
+      return val is timestamp || (val is string && val.size() <= 64);
+    }
+
+    function authEmailLower() {
+      return (request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
     }
 
     // ===============================================================
-    // Domain Validators
+    // Company Membership & Role Helpers
     // ===============================================================
-    function isValidUser() {
-      return hasOnlyAllowedFields(['email', 'createdAt']) &&
-             isValidStringLength('email', 3, 100) &&
-             request.resource.data.createdAt is timestamp;
+    function memberPath(companyId, uid) {
+      return /databases/$(database)/documents/companies/$(companyId)/users/$(uid);
     }
 
-    function isValidTimesheet(userId) {
-      return hasOnlyAllowedFields(['userId', 'companyName', 'weekOf', 'data', 'updatedAt']) &&
-             request.resource.data.userId == userId &&
-             isValidStringLength('companyName', 1, 100) &&
-             isValidStringLength('weekOf', 1, 50) &&
-             request.resource.data.data is string &&
-             request.resource.data.data.size() <= 1000000 && // 1MB limit
-             request.resource.data.updatedAt is timestamp;
+    function companyPath(companyId) {
+      return /databases/$(database)/documents/companies/$(companyId);
+    }
+
+    function invitePath(companyId, inviteId) {
+      return /databases/$(database)/documents/companies/$(companyId)/invitations/$(inviteId);
+    }
+
+    function hasMemberDoc(companyId) {
+      return isAuthenticated() && exists(memberPath(companyId, request.auth.uid));
+    }
+
+    function memberData(companyId) {
+      return get(memberPath(companyId, request.auth.uid)).data;
+    }
+
+    function isActiveMember(companyId) {
+      return hasMemberDoc(companyId) &&
+        memberData(companyId).status == 'active' &&
+        memberData(companyId).archived != true;
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isActiveMember(companyId) && memberData(companyId).role == 'admin';
+    }
+
+    function isCompanyManager(companyId) {
+      return isActiveMember(companyId) && memberData(companyId).role == 'manager';
+    }
+
+    function isCompanyAdminOrManager(companyId) {
+      return isCompanyAdmin(companyId) || isCompanyManager(companyId);
+    }
+
+    function isCompanyOwner(companyId) {
+      return isAuthenticated() &&
+        exists(companyPath(companyId)) &&
+        get(companyPath(companyId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isCompanyPendingDeletion(companyId) {
+      return isCompanyOwner(companyId) &&
+        get(companyPath(companyId)).data.status == 'pending_deletion';
+    }
+
+    function managerCanApprove(companyId) {
+      return isCompanyManager(companyId) &&
+        memberData(companyId).permissions is map &&
+        memberData(companyId).permissions.allowApproveRecords == true;
+    }
+
+    function managerCanAccessUsers(companyId) {
+      return isCompanyManager(companyId) &&
+        memberData(companyId).permissions is map &&
+        memberData(companyId).permissions.accessUsers == true;
     }
 
     // ===============================================================
-    // Rules
+    // Domain Document Validators
+    // ===============================================================
+    function isValidCompanyCreate(companyId) {
+      let d = request.resource.data;
+      return isValidId(companyId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == companyId &&
+        isValidStr(d.name, 1, 160) &&
+        d.ownerUid == request.auth.uid &&
+        isValidStr(d.ownerEmail, 3, 254) &&
+        isValidStr(d.timezone, 1, 80) &&
+        d.status == 'active' &&
+        d.settings is map &&
+        d.createdBy == request.auth.uid &&
+        d.updatedBy == request.auth.uid &&
+        d.createdAt == request.time &&
+        d.updatedAt == request.time;
+    }
+
+    function isValidCompanyUpdate(companyId) {
+      let d = request.resource.data;
+      return isValidId(companyId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == companyId &&
+        d.id == resource.data.id &&
+        isValidStr(d.name, 1, 160) &&
+        isValidStr(d.timezone, 1, 80) &&
+        d.status in ['active', 'pending_deletion'] &&
+        d.settings is map &&
+        d.createdBy == resource.data.createdBy &&
+        d.createdAt == resource.data.createdAt &&
+        d.updatedBy == request.auth.uid &&
+        d.updatedAt == request.time &&
+        (d.ownerUid == resource.data.ownerUid || isCompanyOwner(companyId));
+    }
+
+    function isValidCompanyUserShape(companyId, targetUid) {
+      let d = request.resource.data;
+      return isValidId(targetUid) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.uid == targetUid &&
+        d.companyId == companyId &&
+        isValidStr(d.fullName, 1, 160) &&
+        isValidStr(d.email, 3, 254) &&
+        d.role in ['admin', 'manager', 'employee'] &&
+        d.status in ['active', 'invited', 'disabled', 'archived', 'removed'] &&
+        d.permissions is map &&
+        isOptionalBool(d, 'archived') &&
+        isOptionalStr(d, 'firstName', 80) &&
+        isOptionalStr(d, 'lastName', 80) &&
+        isOptionalStr(d, 'username', 120) &&
+        isOptionalStr(d, 'emailLower', 254) &&
+        isOptionalStr(d, 'departmentId', 128) &&
+        isOptionalStr(d, 'employeeNumber', 64) &&
+        isOptionalStr(d, 'mobilePhone', 40) &&
+        isOptionalNum(d, 'payRate') &&
+        isTimestampOrValid(d.createdAt) &&
+        isTimestampOrValid(d.updatedAt);
+    }
+
+    function isSafeSelfProfileUpdate() {
+      let diff = request.resource.data.diff(resource.data).affectedKeys();
+      return diff.hasOnly([
+        'fullName',
+        'firstName',
+        'lastName',
+        'mobilePhone',
+        'timezone',
+        'email',
+        'emailLower',
+        'lastLoginAt',
+        'updatedAt',
+        'updatedBy'
+      ]) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.companyId == resource.data.companyId &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.status == resource.data.status &&
+        request.resource.data.archived == resource.data.archived &&
+        request.resource.data.permissions == resource.data.permissions &&
+        request.resource.data.payRate == resource.data.payRate &&
+        request.resource.data.rateType == resource.data.rateType &&
+        request.resource.data.updatedBy == request.auth.uid;
+    }
+
+    function isSafeSelfAnonymizeUpdate() {
+      let diff = request.resource.data.diff(resource.data).affectedKeys();
+      return diff.hasOnly([
+        'fullName',
+        'firstName',
+        'lastName',
+        'email',
+        'emailLower',
+        'mobilePhone',
+        'status',
+        'archived',
+        'anonymized',
+        'updatedAt',
+        'updatedBy'
+      ]) &&
+        request.resource.data.status == 'removed' &&
+        request.resource.data.archived == true &&
+        request.resource.data.anonymized == true &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.companyId == resource.data.companyId &&
+        request.resource.data.updatedBy == request.auth.uid;
+    }
+
+    function isValidDepartment(companyId, departmentId) {
+      let d = request.resource.data;
+      return isValidId(departmentId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == departmentId &&
+        d.companyId == companyId &&
+        isValidStr(d.name, 1, 120) &&
+        isOptionalStr(d, 'code', 32) &&
+        d.managerIds is list &&
+        d.managerIds.size() <= 50 &&
+        isOptionalBool(d, 'trackDepartmentHours') &&
+        isTimestampOrValid(d.createdAt) &&
+        isTimestampOrValid(d.updatedAt);
+    }
+
+    function isValidTimeEntry(companyId, entryId) {
+      let d = request.resource.data;
+      return isValidId(entryId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == entryId &&
+        d.companyId == companyId &&
+        isValidId(d.userId) &&
+        isValidStr(d.date, 8, 20) &&
+        d.recordType in ['Work', 'Absence', 'Adjustment'] &&
+        d.approvedByManager is bool &&
+        d.approvedByEmployee is bool &&
+        isOptionalStr(d, 'comment', 1000) &&
+        isOptionalStr(d, 'employeeEditNote', 500) &&
+        isTimestampOrValid(d.createdAt) &&
+        isTimestampOrValid(d.updatedAt);
+    }
+
+    function isValidApprovalRecord(companyId, approvalId) {
+      let d = request.resource.data;
+      return isValidId(approvalId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == approvalId &&
+        d.companyId == companyId &&
+        isValidId(d.entryId) &&
+        isValidId(d.userId) &&
+        d.actorUid == request.auth.uid &&
+        isValidStr(d.action, 2, 64) &&
+        isOptionalStr(d, 'note', 500) &&
+        d.createdAt == request.time &&
+        d.updatedAt == request.time;
+    }
+
+    function isValidNotification(companyId, notificationId) {
+      let d = request.resource.data;
+      return isValidId(notificationId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == notificationId &&
+        d.companyId == companyId &&
+        isValidId(d.userId) &&
+        isValidStr(d.event, 1, 100) &&
+        isValidStr(d.details, 1, 1000) &&
+        d.recipients is list &&
+        d.recipients.size() <= 50 &&
+        isTimestampOrValid(d.createdAt);
+    }
+
+    function isValidAuditLogCreate(companyId, eventId) {
+      let d = request.resource.data;
+      return isValidId(eventId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == eventId &&
+        d.companyId == companyId &&
+        d.actorUid == request.auth.uid &&
+        isValidStr(d.action, 2, 80) &&
+        isValidStr(d.targetType, 2, 64) &&
+        isValidStr(d.summary, 1, 500) &&
+        d.createdAt == request.time;
+    }
+
+    function isValidInvitation(companyId, inviteId) {
+      let d = request.resource.data;
+      return isValidId(inviteId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == inviteId &&
+        d.companyId == companyId &&
+        isValidStr(d.email, 3, 254) &&
+        isValidStr(d.emailLower, 3, 254) &&
+        d.role in ['admin', 'manager', 'employee'] &&
+        d.status in ['pending', 'accepted', 'revoked'] &&
+        isValidId(d.invitedBy) &&
+        isTimestampOrValid(d.createdAt) &&
+        isTimestampOrValid(d.updatedAt);
+    }
+
+    function isValidPtoRequest(companyId, requestId) {
+      let d = request.resource.data;
+      return isValidId(requestId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == requestId &&
+        d.companyId == companyId &&
+        isValidId(d.userId) &&
+        d.status in ['Pending', 'Approved', 'Denied'] &&
+        isTimestampOrValid(d.createdAt);
+    }
+
+    function isValidWorkspaceConfig(companyId, configId) {
+      let d = request.resource.data;
+      return isValidId(configId) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.id == configId &&
+        d.companyId == companyId &&
+        d.payload is string &&
+        d.payload.size() <= 900000 &&
+        isTimestampOrValid(d.updatedAt);
+    }
+
+    function isValidUserCompanyIndex(uid) {
+      let d = request.resource.data;
+      return isValidId(uid) &&
+        hasNoForbiddenSecretFields(d) &&
+        d.uid == uid &&
+        d.companyIds is list &&
+        d.companyIds.size() <= 50 &&
+        isOptionalStr(d, 'defaultCompanyId', 128) &&
+        isTimestampOrValid(d.updatedAt);
+    }
+
+    // Legacy standalone landing sheet validators
+    function isValidLegacyUser() {
+      return request.resource.data.keys().hasOnly(['email', 'createdAt']) &&
+        isValidStr(request.resource.data.email, 3, 254) &&
+        request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidLegacyTimesheet(userId) {
+      return request.resource.data.keys().hasOnly([
+          'userId',
+          'companyName',
+          'weekOf',
+          'data',
+          'updatedAt'
+        ]) &&
+        request.resource.data.userId == userId &&
+        isValidStr(request.resource.data.companyName, 1, 100) &&
+        isValidStr(request.resource.data.weekOf, 1, 50) &&
+        request.resource.data.data is string &&
+        request.resource.data.data.size() <= 1000000 &&
+        request.resource.data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Multi-Tenant Company Workspaces
+    // ===============================================================
+    match /companies/{companyId} {
+      allow get: if isActiveMember(companyId) || isCompanyOwner(companyId) || hasMemberDoc(companyId);
+      allow list: if false;
+
+      // Owner creates company + own active admin profile atomically
+      allow create: if isAuthenticated() &&
+        isValidCompanyCreate(companyId) &&
+        existsAfter(memberPath(companyId, request.auth.uid)) &&
+        getAfter(memberPath(companyId, request.auth.uid)).data.role == 'admin' &&
+        getAfter(memberPath(companyId, request.auth.uid)).data.status == 'active';
+
+      allow update: if isCompanyAdmin(companyId) && isValidCompanyUpdate(companyId);
+      allow delete: if isCompanyOwner(companyId);
+
+      // -------------------------------------------------------------
+      // Company Users (Profiles, Roles, Permissions)
+      // -------------------------------------------------------------
+      match /users/{targetUid} {
+        allow get: if isOwner(targetUid) || isCompanyAdminOrManager(companyId);
+        allow list: if isCompanyAdminOrManager(companyId);
+
+        allow create: if isValidCompanyUserShape(companyId, targetUid) && (
+          (
+            isOwner(targetUid) &&
+            request.resource.data.role == 'admin' &&
+            request.resource.data.status == 'active' &&
+            existsAfter(companyPath(companyId)) &&
+            getAfter(companyPath(companyId)).data.ownerUid == request.auth.uid
+          ) ||
+          (
+            isCompanyAdmin(companyId)
+          ) ||
+          (
+            managerCanAccessUsers(companyId) &&
+            request.resource.data.role != 'admin'
+          ) ||
+          (
+            isOwner(targetUid) &&
+            request.resource.data.status == 'active' &&
+            request.resource.data.inviteId is string &&
+            exists(invitePath(companyId, request.resource.data.inviteId)) &&
+            get(invitePath(companyId, request.resource.data.inviteId)).data.status == 'pending' &&
+            get(invitePath(companyId, request.resource.data.inviteId)).data.emailLower == authEmailLower() &&
+            get(invitePath(companyId, request.resource.data.inviteId)).data.role == request.resource.data.role &&
+            get(invitePath(companyId, request.resource.data.inviteId)).data.permissions == request.resource.data.permissions
+          )
+        );
+
+        allow update: if isValidCompanyUserShape(companyId, targetUid) && (
+          (
+            isOwner(targetUid) &&
+            isActiveMember(companyId) &&
+            isSafeSelfProfileUpdate()
+          ) ||
+          (
+            isOwner(targetUid) &&
+            isActiveMember(companyId) &&
+            !isCompanyOwner(companyId) &&
+            resource.data.role != 'admin' &&
+            isSafeSelfAnonymizeUpdate()
+          ) ||
+          (
+            isCompanyAdmin(companyId) &&
+            (
+              targetUid != get(companyPath(companyId)).data.ownerUid ||
+              isCompanyOwner(companyId) ||
+              (
+                request.resource.data.role == 'admin' &&
+                request.resource.data.status == 'active' &&
+                request.resource.data.archived != true
+              )
+            )
+          ) ||
+          (
+            managerCanAccessUsers(companyId) &&
+            resource.data.role != 'admin' &&
+            request.resource.data.role != 'admin' &&
+            targetUid != get(companyPath(companyId)).data.ownerUid
+          )
+        );
+
+        allow delete: if (
+          isCompanyAdmin(companyId) &&
+          (
+            targetUid != get(companyPath(companyId)).data.ownerUid ||
+            isCompanyOwner(companyId)
+          )
+        ) || (
+          isOwner(targetUid) &&
+          isActiveMember(companyId) &&
+          !isCompanyOwner(companyId) &&
+          resource.data.role != 'admin'
+        ) || (
+          isAuthenticated() &&
+          resource.data.status == 'invited' &&
+          resource.data.emailLower == authEmailLower()
+        ) || isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // Departments
+      // -------------------------------------------------------------
+      match /departments/{departmentId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if isValidDepartment(companyId, departmentId) && (
+          isCompanyAdminOrManager(companyId) ||
+          (
+            isAuthenticated() &&
+            existsAfter(companyPath(companyId)) &&
+            getAfter(companyPath(companyId)).data.ownerUid == request.auth.uid
+          )
+        );
+        allow update: if isCompanyAdminOrManager(companyId) && isValidDepartment(companyId, departmentId);
+        allow delete: if isCompanyAdmin(companyId) || isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // Time Entries (Work, Absence, Adjustment)
+      // -------------------------------------------------------------
+      match /timeEntries/{entryId} {
+        allow get, list: if isActiveMember(companyId) && (
+          isCompanyAdminOrManager(companyId) ||
+          resource.data.userId == request.auth.uid
+        );
+
+        allow create: if isActiveMember(companyId) &&
+          isValidTimeEntry(companyId, entryId) && (
+            isCompanyAdminOrManager(companyId) ||
+            (
+              request.resource.data.userId == request.auth.uid &&
+              request.resource.data.approvedByManager == false
+            )
+          );
+
+        allow update: if isActiveMember(companyId) &&
+          isValidTimeEntry(companyId, entryId) &&
+          request.resource.data.companyId == resource.data.companyId && (
+            isCompanyAdmin(companyId) ||
+            (
+              isCompanyManager(companyId) &&
+              (
+                request.resource.data.approvedByManager == resource.data.approvedByManager ||
+                managerCanApprove(companyId)
+              )
+            ) ||
+            (
+              resource.data.userId == request.auth.uid &&
+              request.resource.data.userId == request.auth.uid &&
+              request.resource.data.approvedByManager == false
+            )
+          );
+
+        allow delete: if isActiveMember(companyId) && (
+          isCompanyAdminOrManager(companyId) ||
+          (
+            resource.data.userId == request.auth.uid &&
+            resource.data.approvedByManager == false
+          )
+        ) || isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // Approvals History
+      // -------------------------------------------------------------
+      match /approvals/{approvalId} {
+        allow get, list: if isActiveMember(companyId) && (
+          isCompanyAdminOrManager(companyId) ||
+          resource.data.userId == request.auth.uid
+        );
+        allow create: if isActiveMember(companyId) &&
+          isValidApprovalRecord(companyId, approvalId) && (
+            isCompanyAdmin(companyId) ||
+            managerCanApprove(companyId) ||
+            (
+              request.resource.data.userId == request.auth.uid &&
+              request.resource.data.action in ['employee_approve', 'employee_unapprove']
+            )
+          );
+        allow update: if false;
+        allow delete: if isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // Notifications Log
+      // -------------------------------------------------------------
+      match /notifications/{notificationId} {
+        allow get, list: if isActiveMember(companyId) && (
+          isCompanyAdminOrManager(companyId) ||
+          resource.data.userId == request.auth.uid
+        );
+        allow create: if isActiveMember(companyId) && isValidNotification(companyId, notificationId);
+        allow update: if isCompanyAdminOrManager(companyId) && isValidNotification(companyId, notificationId);
+        allow delete: if isCompanyAdmin(companyId) || isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // PTO Requests
+      // -------------------------------------------------------------
+      match /ptoRequests/{requestId} {
+        allow get, list: if isActiveMember(companyId) && (
+          isCompanyAdminOrManager(companyId) ||
+          resource.data.userId == request.auth.uid
+        );
+        allow create: if isActiveMember(companyId) &&
+          isValidPtoRequest(companyId, requestId) && (
+            isCompanyAdminOrManager(companyId) ||
+            (
+              request.resource.data.userId == request.auth.uid &&
+              request.resource.data.status == 'Pending'
+            )
+          );
+        allow update: if isCompanyAdminOrManager(companyId) && isValidPtoRequest(companyId, requestId);
+        allow delete: if isCompanyAdmin(companyId) || isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // Immutable Audit Log (append-only during active company life)
+      // -------------------------------------------------------------
+      match /auditLog/{eventId} {
+        allow get, list: if isCompanyAdminOrManager(companyId);
+        allow create: if isValidAuditLogCreate(companyId, eventId) && (
+          isActiveMember(companyId) ||
+          (
+            isAuthenticated() &&
+            existsAfter(companyPath(companyId)) &&
+            getAfter(companyPath(companyId)).data.ownerUid == request.auth.uid
+          ) ||
+          (
+            isAuthenticated() &&
+            existsAfter(memberPath(companyId, request.auth.uid)) &&
+            getAfter(memberPath(companyId, request.auth.uid)).data.status == 'active'
+          )
+        );
+        allow update: if false;
+        allow delete: if isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // Company Invitations
+      // -------------------------------------------------------------
+      match /invitations/{inviteId} {
+        allow get: if isCompanyAdminOrManager(companyId) ||
+          (isAuthenticated() && resource.data.emailLower == authEmailLower());
+        allow list: if isCompanyAdminOrManager(companyId);
+
+        allow create: if isValidInvitation(companyId, inviteId) && (
+          isCompanyAdmin(companyId) ||
+          (managerCanAccessUsers(companyId) && request.resource.data.role != 'admin')
+        );
+
+        allow update: if isValidInvitation(companyId, inviteId) && (
+          isCompanyAdmin(companyId) ||
+          (
+            managerCanAccessUsers(companyId) &&
+            resource.data.role != 'admin' &&
+            request.resource.data.role != 'admin'
+          ) ||
+          (
+            isAuthenticated() &&
+            resource.data.status == 'pending' &&
+            resource.data.emailLower == authEmailLower() &&
+            request.resource.data.status == 'accepted' &&
+            request.resource.data.acceptedByUid == request.auth.uid &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.companyId == resource.data.companyId
+          )
+        );
+
+        allow delete: if isCompanyAdmin(companyId) || isCompanyPendingDeletion(companyId);
+      }
+
+      // -------------------------------------------------------------
+      // Company Workspace Configuration (Shifts, OT Rules, PTO, Notif Settings)
+      // -------------------------------------------------------------
+      match /workspaceConfig/{configId} {
+        allow read: if isActiveMember(companyId);
+        allow create: if isValidWorkspaceConfig(companyId, configId) && (
+          isCompanyAdminOrManager(companyId) ||
+          (
+            isAuthenticated() &&
+            existsAfter(companyPath(companyId)) &&
+            getAfter(companyPath(companyId)).data.ownerUid == request.auth.uid
+          )
+        );
+        allow update: if isCompanyAdminOrManager(companyId) && isValidWorkspaceConfig(companyId, configId);
+        allow delete: if isCompanyAdmin(companyId) || isCompanyPendingDeletion(companyId);
+      }
+    }
+
+    // ===============================================================
+    // Email-Indexed Pending Invitations (for auto-discovery on sign-in)
+    // ===============================================================
+    match /pendingInvites/{inviteId} {
+      allow get, list: if isAuthenticated() && (
+        resource.data.emailLower == authEmailLower() ||
+        isCompanyAdminOrManager(resource.data.companyId)
+      );
+      allow create: if isAuthenticated() &&
+        isValidInvitation(request.resource.data.companyId, inviteId) && (
+          isCompanyAdmin(request.resource.data.companyId) ||
+          (
+            managerCanAccessUsers(request.resource.data.companyId) &&
+            request.resource.data.role != 'admin'
+          )
+        );
+      allow update: if isAuthenticated() &&
+        isValidInvitation(resource.data.companyId, inviteId) && (
+          isCompanyAdmin(resource.data.companyId) ||
+          (
+            resource.data.status == 'pending' &&
+            resource.data.emailLower == authEmailLower() &&
+            request.resource.data.status == 'accepted' &&
+            request.resource.data.acceptedByUid == request.auth.uid &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.companyId == resource.data.companyId
+          )
+        );
+      allow delete: if isAuthenticated() && (
+        isCompanyAdmin(resource.data.companyId) ||
+        isCompanyPendingDeletion(resource.data.companyId) ||
+        resource.data.emailLower == authEmailLower()
+      );
+    }
+
+    // ===============================================================
+    // User-to-Company Membership Index
+    // ===============================================================
+    match /userCompanies/{uid} {
+      allow get: if isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid) && isValidUserCompanyIndex(uid);
+      allow update: if isOwner(uid) && isValidUserCompanyIndex(uid);
+      allow delete: if isOwner(uid);
+    }
+
+    // ===============================================================
+    // Legacy Standalone Landing Sheet Cloud Sync (Preserved)
     // ===============================================================
     match /users/{userId} {
       allow read: if isOwner(userId);
-      allow create: if isOwner(userId) && isValidUser();
-      allow update: if isOwner(userId) && isValidUser() && request.resource.data.createdAt == resource.data.createdAt;
-      
+      allow create: if isOwner(userId) && isValidLegacyUser();
+      allow update: if isOwner(userId) &&
+        isValidLegacyUser() &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isOwner(userId);
+
       match /timesheets/{timesheetId} {
         allow read: if isOwner(userId);
-        allow create: if isOwner(userId) && isValidTimesheet(userId);
-        allow update: if isOwner(userId) && isValidTimesheet(userId);
+        allow create: if isOwner(userId) && isValidLegacyTimesheet(userId);
+        allow update: if isOwner(userId) && isValidLegacyTimesheet(userId);
         allow delete: if isOwner(userId);
       }
+    }
+
+    // ===============================================================
+    // Default Deny Catch-All
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

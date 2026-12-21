@@ -1,65 +1,284 @@
 {
   "entities": {
-    "Timesheet": {
-      "title": "Timesheet",
-      "description": "A timesheet record for an employee for a specific week and company.",
+    "Company": {
+      "title": "Company",
+      "description": "A tenant business workspace with payroll, rounding, holiday, and approval settings.",
       "type": "object",
       "properties": {
-        "userId": {
-          "type": "string",
-          "description": "The ID of the user who owns this timesheet."
-        },
-        "companyName": {
-          "type": "string",
-          "description": "The name of the company this timesheet is for."
-        },
-        "weekOf": {
-          "type": "string",
-          "description": "The week this timesheet is for."
-        },
-        "data": {
-          "type": "string",
-          "description": "JSON stringified timesheet data."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "When the timesheet was last updated."
-        }
+        "id": { "type": "string", "description": "Unique company identifier." },
+        "name": { "type": "string", "description": "Display name of the business." },
+        "shortName": { "type": "string", "description": "Short code for reports." },
+        "ownerUid": { "type": "string", "description": "Firebase Auth UID of the primary owner." },
+        "ownerEmail": { "type": "string", "format": "email", "description": "Owner email address." },
+        "timezone": { "type": "string", "description": "Primary IANA timezone." },
+        "status": { "type": "string", "enum": ["active", "pending_deletion"], "description": "Lifecycle status." },
+        "settings": { "type": "object", "description": "Full company timekeeping and payroll settings." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["id", "name", "ownerUid", "timezone", "status", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "CompanyUser": {
+      "title": "CompanyUser",
+      "description": "A member profile inside a company workspace. Never stores passwords or tokens.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID (or pending profile ID before invite claim)." },
+        "companyId": { "type": "string" },
+        "fullName": { "type": "string" },
+        "firstName": { "type": "string" },
+        "lastName": { "type": "string" },
+        "username": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "type": "string", "enum": ["admin", "manager", "employee"] },
+        "departmentId": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "invited", "disabled", "archived", "removed"] },
+        "archived": { "type": "boolean" },
+        "permissions": { "type": "object" },
+        "employeeNumber": { "type": "string" },
+        "mobilePhone": { "type": "string" },
+        "hireDate": { "type": "string" },
+        "employmentType": { "type": "string" },
+        "rateType": { "type": "string" },
+        "payRate": { "type": "number" },
+        "timezone": { "type": "string" },
+        "autoLunchMode": { "type": "string" },
+        "autoLunchMinutes": { "type": "number" },
+        "autoLunchAfterHours": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "companyId", "fullName", "email", "role", "status", "permissions", "createdAt", "updatedAt"]
+    },
+    "Department": {
+      "title": "Department",
+      "description": "Organizational department inside a company.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "managerIds": { "type": "array", "items": { "type": "string" } },
+        "trackDepartmentHours": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["id", "companyId", "name", "createdAt", "updatedAt"]
+    },
+    "TimeEntry": {
+      "title": "TimeEntry",
+      "description": "Work shift, absence/PTO, or hours/amount adjustment entry for an employee.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "userId": { "type": "string" },
+        "date": { "type": "string" },
+        "recordType": { "type": "string", "enum": ["Work", "Absence", "Adjustment"] },
+        "timeIn": { "type": "string" },
+        "timeOut": { "type": "string" },
+        "lunchStart": { "type": "string" },
+        "lunchEnd": { "type": "string" },
+        "workingNow": { "type": "boolean" },
+        "savedWorkedHours": { "type": "number" },
+        "approvedByManager": { "type": "boolean" },
+        "approvedByEmployee": { "type": "boolean" },
+        "requestStatus": { "type": "string", "enum": ["Approved", "Pending", "Denied"] },
+        "comment": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["id", "companyId", "userId", "date", "recordType", "approvedByManager", "approvedByEmployee", "createdAt", "updatedAt"]
+    },
+    "ApprovalRecord": {
+      "title": "ApprovalRecord",
+      "description": "Approval or request decision record linked to a time entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "entryId": { "type": "string" },
+        "userId": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorRole": { "type": "string" },
+        "action": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["id", "companyId", "entryId", "userId", "actorUid", "action", "createdAt", "updatedAt"]
+    },
+    "NotificationEvent": {
+      "title": "NotificationEvent",
+      "description": "Logged attendance or approval notification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "userId": { "type": "string" },
+        "event": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "recipients": { "type": "array", "items": { "type": "string" } },
+        "details": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "userId", "event", "details", "createdAt"]
+    },
+    "AuditLogEvent": {
+      "title": "AuditLogEvent",
+      "description": "Immutable append-only audit trail of account, role, permission, status, and settings changes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "summary": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "actorUid", "action", "targetType", "summary", "createdAt"]
+    },
+    "Invitation": {
+      "title": "Invitation",
+      "description": "Email-based team invitation to join a company workspace without plaintext passwords.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "companyName": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "emailLower": { "type": "string" },
+        "fullName": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "manager", "employee"] },
+        "departmentId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "invitedBy": { "type": "string" },
+        "acceptedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "email", "emailLower", "role", "status", "invitedBy", "createdAt", "updatedAt"]
+    },
+    "UserCompanyIndex": {
+      "title": "UserCompanyIndex",
+      "description": "Maps a Firebase Auth UID to their active company workspaces and default company.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "companyIds": { "type": "array", "items": { "type": "string" } },
+        "defaultCompanyId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "companyIds", "updatedAt"]
+    },
+    "WorkspaceConfig": {
+      "title": "WorkspaceConfig",
+      "description": "Company-scoped configuration documents (shifts, overtime rules, PTO config, notification rules).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "payload": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["id", "companyId", "payload", "updatedAt"]
+    },
+    "Timesheet": {
+      "title": "Timesheet",
+      "description": "A standalone landing timesheet record for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "companyName": { "type": "string" },
+        "weekOf": { "type": "string" },
+        "data": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "companyName", "weekOf", "data"]
     },
     "User": {
       "title": "User",
-      "description": "A user profile.",
+      "description": "Legacy personal user profile for standalone landing timesheet sync.",
       "type": "object",
       "properties": {
-        "email": {
-          "type": "string",
-          "format": "email",
-          "description": "The user's email address."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "When the user account was created."
-        }
+        "email": { "type": "string", "format": "email" },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["email"]
     }
   },
   "firestore": {
+    "/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/Company" },
+      "description": "Company workspace root documents."
+    },
+    "/companies/{companyId}/users/{uid}": {
+      "schema": { "$ref": "#/entities/CompanyUser" },
+      "description": "Company member profiles and role/permission assignments."
+    },
+    "/companies/{companyId}/departments/{departmentId}": {
+      "schema": { "$ref": "#/entities/Department" },
+      "description": "Company departments."
+    },
+    "/companies/{companyId}/timeEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/TimeEntry" },
+      "description": "Employee time entries, absences, and adjustments."
+    },
+    "/companies/{companyId}/approvals/{approvalId}": {
+      "schema": { "$ref": "#/entities/ApprovalRecord" },
+      "description": "Approval decisions and timestamps."
+    },
+    "/companies/{companyId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationEvent" },
+      "description": "Attendance and approval notifications."
+    },
+    "/companies/{companyId}/auditLog/{eventId}": {
+      "schema": { "$ref": "#/entities/AuditLogEvent" },
+      "description": "Immutable audit trail."
+    },
+    "/companies/{companyId}/invitations/{inviteId}": {
+      "schema": { "$ref": "#/entities/Invitation" },
+      "description": "Company team invitations."
+    },
+    "/companies/{companyId}/workspaceConfig/{configId}": {
+      "schema": { "$ref": "#/entities/WorkspaceConfig" },
+      "description": "Company scheduling, PTO, overtime, and notification configuration."
+    },
+    "/pendingInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/Invitation" },
+      "description": "Email-indexed pending invitations so invited users can discover and claim invites upon sign-in."
+    },
+    "/userCompanies/{uid}": {
+      "schema": { "$ref": "#/entities/UserCompanyIndex" },
+      "description": "User-to-company membership index and default workspace selection."
+    },
     "/users/{userId}": {
-      "schema": {
-        "$ref": "#/entities/User"
-      },
-      "description": "User profiles."
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Legacy personal profiles for standalone landing timesheet cloud sync."
     },
     "/users/{userId}/timesheets/{timesheetId}": {
-      "schema": {
-        "$ref": "#/entities/Timesheet"
-      },
-      "description": "Timesheets for a specific user."
+      "schema": { "$ref": "#/entities/Timesheet" },
+      "description": "Legacy standalone landing timesheet cloud sync records."
     }
   }
 }

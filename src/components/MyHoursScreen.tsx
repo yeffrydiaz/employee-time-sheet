@@ -13,7 +13,6 @@ import {
   LogOut,
   Plus,
   Lock,
-  ArrowLeft,
   X,
   AlertTriangle,
   Download,
@@ -21,25 +20,50 @@ import {
   HelpCircle,
   Settings,
   DollarSign,
+  Calendar,
+  ChevronDown,
+  ChevronUp,
+  Sun,
+  Moon,
+  ShieldCheck,
+  Palmtree,
+  CalendarClock,
 } from 'lucide-react';
 import SignatureCanvas from 'react-signature-canvas';
-import { AbsenceType, AppUser, Company, TimeRecord } from '../types/timeclock';
+import { AppUser, Company, Shift, TimeRecord } from '../types/timeclock';
 import { generateVectorTimesheetPDF, triggerPrintAndDownloadPDF } from '../services/pdfExport';
 import {
   createAbsenceEntries,
   createWorkEntries,
+  getCompanyById,
+  getOvertimeEvaluationOptions,
+  getPtoRequests,
+  getPtoTypes,
+  getShiftSchedules,
+  getShifts,
   getTimeRecords,
   getTodayISO,
+  getUserPtoBalances,
+  getUsers,
   setRecordsApproval,
   signOutSession,
+  submitPtoRequest,
   updateTimeRecord,
 } from '../services/dataStore';
+import { signOutCloudWorkspace } from '../services/cloudStore';
+import { SyncStatusBanner } from './SyncStatusBanner';
 import {
   addDaysISO,
+  describeEditLockStatus,
+  EDIT_LOCK_TOOLTIP,
   evaluateRecordsWithOvertime,
+  formatDateDisplay,
   formatHours,
+  formatTimeDisplay,
   getPayPeriodRange,
+  isRecordEditLocked,
   isRecordFullyApproved,
+  listDatesInRange,
   summarizeEvaluatedRecords,
 } from '../services/calculations';
 import {
@@ -47,7 +71,6 @@ import {
   fetchPublicHolidaysFromAPI,
   getCustomHolidays,
 } from '../services/holidays';
-import { Calendar } from 'lucide-react';
 
 interface MyHoursScreenProps {
   user: AppUser;
@@ -56,21 +79,32 @@ interface MyHoursScreenProps {
   onSignOut: () => void;
 }
 
-const ABSENCE_TYPES: AbsenceType[] = [
-  'Vacation',
-  'Sick',
-  'Personal',
-  'Holiday',
-  'Comp Time',
-  'Unpaid Leave',
-];
+const UNPAID_LEAVE_OPTION = '__UNPAID_LEAVE__';
 
 export default function MyHoursScreen({
-  user,
-  company,
+  user: initialUser,
+  company: initialCompany,
   onNavigate,
   onSignOut,
 }: MyHoursScreenProps) {
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  useEffect(() => {
+    const onStoreUpdated = () => setRefreshTick(t => t + 1);
+    window.addEventListener('tsm-store-updated', onStoreUpdated);
+    return () => window.removeEventListener('tsm-store-updated', onStoreUpdated);
+  }, []);
+
+  const company = useMemo(
+    () => getCompanyById(initialCompany.id) || initialCompany,
+    [initialCompany, refreshTick]
+  );
+
+  const user = useMemo(() => {
+    const all = getUsers(company.id, { includeArchived: true });
+    return all.find(u => u.id === initialUser.id) || initialUser;
+  }, [company.id, initialUser, refreshTick]);
+
   const todayISO = getTodayISO();
   const initialPeriod = useMemo(
     () => getPayPeriodRange(company, todayISO, 0),
@@ -78,8 +112,26 @@ export default function MyHoursScreen({
   );
 
   const [periodStart, setPeriodStart] = useState(initialPeriod.startDate);
-  const [refreshTick, setRefreshTick] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
+  const [employeeEditNoteDraft, setEmployeeEditNoteDraft] = useState('');
+  const [showPtoPanel, setShowPtoPanel] = useState(false);
+  const editNoteInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      document.documentElement.classList.contains('dark') ||
+      localStorage.getItem('theme') === 'dark'
+    );
+  });
+
+  const toggleTheme = () => {
+    const next = !isDark;
+    setIsDark(next);
+    document.documentElement.classList.toggle('dark', next);
+    localStorage.setItem('theme', next ? 'dark' : 'light');
+  };
 
   // Request modals
   const [showEntryRequestModal, setShowEntryRequestModal] = useState(false);
@@ -91,12 +143,13 @@ export default function MyHoursScreen({
 
   const [showAbsenceRequestModal, setShowAbsenceRequestModal] = useState(false);
   const [absDate, setAbsDate] = useState(todayISO);
-  const [absType, setAbsType] = useState<AbsenceType>('Sick');
+  const [absEndDate, setAbsEndDate] = useState(todayISO);
+  const [absSelection, setAbsSelection] = useState<string>('');
   const [absHours, setAbsHours] = useState('8.00');
   const [absComment, setAbsComment] = useState('');
   const [absError, setAbsError] = useState('');
 
-  // Signature state (same as landing sheet)
+  // Signature state
   const [signatureMode, setSignatureMode] = useState<'draw' | 'type'>('draw');
   const [typedName, setTypedName] = useState(user.fullName);
   const [signature, setSignature] = useState('');
@@ -105,6 +158,10 @@ export default function MyHoursScreen({
   const [historyPointer, setHistoryPointer] = useState<number>(-1);
   const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
   const sigCanvas = useRef<SignatureCanvas>(null);
+
+  // Mobile day card accordion state & refs
+  const [expandedMobileDays, setExpandedMobileDays] = useState<number[]>([]);
+  const mobileDayCardRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   const signatureDateWarning = useMemo(() => {
     if (!sigDate || !sigDate.includes('-')) return null;
@@ -268,6 +325,34 @@ export default function MyHoursScreen({
     return list;
   }, [periodStart, numDays]);
 
+  const todayRowIndex = useMemo(
+    () => periodDates.findIndex(p => p.date === todayISO),
+    [periodDates, todayISO]
+  );
+
+  // Auto-expand today's card on mobile when period changes
+  useEffect(() => {
+    if (todayRowIndex >= 0) {
+      setExpandedMobileDays([todayRowIndex]);
+    } else {
+      setExpandedMobileDays([0]);
+    }
+  }, [todayRowIndex, periodStart]);
+
+  const toggleMobileDay = (idx: number) => {
+    setExpandedMobileDays(prev =>
+      prev.includes(idx) ? prev.filter(i => i !== idx) : [...prev, idx]
+    );
+  };
+
+  const jumpToMobileDay = (idx: number) => {
+    if (idx < 0 || idx >= periodDates.length) return;
+    setExpandedMobileDays(prev => (prev.includes(idx) ? prev : [...prev, idx]));
+    setTimeout(() => {
+      mobileDayCardRefs.current[idx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 50);
+  };
+
   const periodRangeLabel = useMemo(() => {
     if (!periodDates.length) return '';
     const first = periodDates[0].date;
@@ -312,9 +397,63 @@ export default function MyHoursScreen({
     );
   }, [highlightHolidays, holidayCountry, periodDates, holidaySyncTick, refreshTick]);
 
+  const otEvalOptions = useMemo(
+    () => getOvertimeEvaluationOptions(company.id),
+    [company.id, refreshTick]
+  );
+
+  const ptoTypes = useMemo(() => getPtoTypes(company.id), [company.id, refreshTick]);
+
+  useEffect(() => {
+    if (!absSelection && ptoTypes.length > 0) {
+      const sick = ptoTypes.find(t => t.name === 'Sick') || ptoTypes[0];
+      setAbsSelection(sick.id);
+    }
+  }, [absSelection, ptoTypes]);
+
+  const ptoBalances = useMemo(
+    () => getUserPtoBalances(company.id, user.id),
+    [company.id, user.id, refreshTick]
+  );
+
+  const myPtoRequests = useMemo(
+    () => getPtoRequests(company.id).filter(r => r.userId === user.id),
+    [company.id, user.id, refreshTick]
+  );
+
+  const periodScheduledShiftsByDate = useMemo(() => {
+    const start = periodDates[0]?.date || '';
+    const end = periodDates[periodDates.length - 1]?.date || '';
+    if (!start || !end) return {} as Record<string, Shift[]>;
+    const shiftsMap: Record<string, Shift> = {};
+    getShifts(company.id).forEach(s => {
+      if (!s.archived) shiftsMap[s.id] = s;
+    });
+    const entries = getShiftSchedules(company.id, start, end).filter(
+      e => e.userId === user.id
+    );
+    const byDate: Record<string, Shift[]> = {};
+    entries.forEach(e => {
+      const s = shiftsMap[e.shiftId];
+      if (!s) return;
+      if (!byDate[e.date]) byDate[e.date] = [];
+      if (!byDate[e.date].some(existing => existing.id === s.id)) {
+        byDate[e.date].push(s);
+      }
+    });
+    return byDate;
+  }, [company.id, user.id, periodDates, refreshTick]);
+
   const evaluatedMap = useMemo(
-    () => evaluateRecordsWithOvertime(allCompanyRecords, company, { [user.id]: user }),
-    [allCompanyRecords, company, user]
+    () =>
+      evaluateRecordsWithOvertime(
+        allCompanyRecords,
+        company,
+        { [user.id]: user },
+        undefined,
+        otEvalOptions
+      ),
+    [allCompanyRecords, company, user, otEvalOptions]
   );
 
   const userPeriodRecords = useMemo(() => {
@@ -336,24 +475,50 @@ export default function MyHoursScreen({
     () => Math.max(0, periodSummary.totalHours - 40),
     [periodSummary.totalHours]
   );
-  const overtimeDisplayHours = useMemo(
-    () =>
-      company.calculateOvertimeWeekly !== false
-        ? periodSummary.otHours
-        : over40PeriodHours,
-    [
-      company.calculateOvertimeWeekly,
-      over40PeriodHours,
-      periodSummary.otHours,
-    ]
-  );
-  const isOvertimeStatus = overtimeDisplayHours > 0;
-
+  const overtimeDisplayHours = useMemo(() => {
+    if (user.overtimeRuleEnabled === false) return 0;
+    return company.calculateOvertimeWeekly !== false
+      ? periodSummary.otHours
+      : over40PeriodHours;
+  }, [
+    user.overtimeRuleEnabled,
+    company.calculateOvertimeWeekly,
+    over40PeriodHours,
+    periodSummary.otHours,
+  ]);
+  const doubleTimeDisplayHours = periodSummary.dtHours || 0;
+  const isOvertimeStatus = overtimeDisplayHours > 0 || doubleTimeDisplayHours > 0;
 
   const canEditOwnTime = Boolean(user.permissions.allowEditOwnTime);
+  const canRequestPtoOrAbsence =
+    Boolean(user.permissions.allowAddAbsenceRequest) ||
+    company.allowRequestPtoMode === 'In All Conditions';
   const showEmployeeApprove = company.approvalMode === 'Employee and Manager';
   const isAllowedBusinessPayUser =
     user.role === 'Admin' || user.role === 'Manager' || Boolean(user.permissions?.viewOwnPayRate);
+
+  const editLockBanner = useMemo(
+    () =>
+      company.editLockMode && company.editLockMode !== 'Off'
+        ? describeEditLockStatus(company, todayISO)
+        : null,
+    [company, todayISO]
+  );
+
+  const approvableRecordsInPeriod = useMemo(
+    () =>
+      userPeriodRecords.filter(
+        r => r.requestStatus !== 'Pending' && r.requestStatus !== 'Denied'
+      ),
+    [userPeriodRecords]
+  );
+
+  const allApprovableEditLocked = useMemo(
+    () =>
+      approvableRecordsInPeriod.length > 0 &&
+      approvableRecordsInPeriod.every(r => isRecordEditLocked(r, company, todayISO)),
+    [approvableRecordsInPeriod, company, todayISO]
+  );
 
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [optionalHourlyWage, setOptionalHourlyWage] = useState<string>(() => {
@@ -402,21 +567,42 @@ export default function MyHoursScreen({
     value: string
   ) => {
     if (!canEditOwnTime) return;
+    setErrorMessage('');
+
+    if (isRecordEditLocked(existingRecord ?? { date: dateStr }, company, todayISO)) {
+      setErrorMessage(EDIT_LOCK_TOOLTIP);
+      return;
+    }
 
     if (existingRecord) {
       if (isRecordFullyApproved(existingRecord, company)) return;
+
+      const resolvedEditNote =
+        employeeEditNoteDraft.trim() || existingRecord.employeeEditNote || '';
+      if (company.employeeEditNoteEnabled && !resolvedEditNote) {
+        setErrorMessage(
+          'An edit note is required when editing your time entry. Please enter your edit reason above first.'
+        );
+        editNoteInputRef.current?.focus();
+        return;
+      }
+
       const res = updateTimeRecord(
         company.id,
         existingRecord.id,
         { [field]: value },
-        { editedByEmployee: true }
+        {
+          editedByEmployee: true,
+          employeeEditNote: resolvedEditNote || undefined,
+        }
       );
-      if (res.ok) {
-        setRefreshTick(t => t + 1);
-        setStatusMessage('Record updated (manager approval reset).');
+      if ('error' in res) {
+        setErrorMessage(res.error);
+        return;
       }
+      setRefreshTick(t => t + 1);
+      setStatusMessage('Record updated (manager approval reset).');
     } else {
-      // Create a work record on first time entry
       const timeIn = field === 'timeIn' ? value : '09:00';
       const timeOut = field === 'timeOut' ? value : '17:00';
       const res = createWorkEntries(company.id, {
@@ -428,23 +614,34 @@ export default function MyHoursScreen({
         lunchEnd: field === 'lunchEnd' ? value : '',
         comment: field === 'comment' ? value : '',
       });
-      if (res.ok) {
-        setRefreshTick(t => t + 1);
+      if ('error' in res) {
+        setErrorMessage(res.error);
+        return;
       }
+      setRefreshTick(t => t + 1);
     }
   };
 
   const handleApproveMyTimecard = () => {
-    const ids = userPeriodRecords
-      .filter(r => r.requestStatus !== 'Pending' && r.requestStatus !== 'Denied')
-      .map(r => r.id);
-    if (ids.length === 0) {
+    setErrorMessage('');
+    if (approvableRecordsInPeriod.length === 0) {
       setStatusMessage('No records in this period to approve.');
       return;
     }
-    setRecordsApproval(company.id, ids, { approvedByEmployee: true });
+    if (allApprovableEditLocked) {
+      setErrorMessage(EDIT_LOCK_TOOLTIP);
+      return;
+    }
+    const unlockedIds = approvableRecordsInPeriod
+      .filter(r => !isRecordEditLocked(r, company, todayISO))
+      .map(r => r.id);
+    const res = setRecordsApproval(company.id, unlockedIds, { approvedByEmployee: true });
+    if ('error' in res) {
+      setErrorMessage(res.error);
+      return;
+    }
     setRefreshTick(t => t + 1);
-    setStatusMessage('Your timecard for this period has been approved ✓');
+    setStatusMessage('Your timecard for this period has been approved.');
   };
 
   const handleSubmitEntryRequest = (e: React.FormEvent) => {
@@ -462,7 +659,7 @@ export default function MyHoursScreen({
       comment: reqComment,
       requestStatus: 'Pending',
     });
-    if (!res.ok) {
+    if ('error' in res) {
       setReqError(res.error);
       return;
     }
@@ -472,32 +669,85 @@ export default function MyHoursScreen({
     setStatusMessage('Entry request submitted (Pending manager approval).');
   };
 
+  const selectedPtoTypeForModal = useMemo(
+    () =>
+      absSelection !== UNPAID_LEAVE_OPTION
+        ? ptoTypes.find(t => t.id === absSelection) || null
+        : null,
+    [absSelection, ptoTypes]
+  );
+
+  const selectedPtoBalanceForModal = useMemo(
+    () =>
+      selectedPtoTypeForModal
+        ? ptoBalances.find(b => b.ptoTypeId === selectedPtoTypeForModal.id) || null
+        : null,
+    [selectedPtoTypeForModal, ptoBalances]
+  );
+
   const handleSubmitAbsenceRequest = (e: React.FormEvent) => {
     e.preventDefault();
     setAbsError('');
-    if (!user.permissions.allowAddAbsenceRequest) {
+    if (!canRequestPtoOrAbsence) {
       setAbsError('You do not have permission to request absences.');
       return;
     }
     const hrs = parseFloat(absHours);
-    const isPaid = absType !== 'Unpaid Leave';
-    const res = createAbsenceEntries(company.id, {
-      userIds: [user.id],
-      date: absDate,
-      absenceType: absType,
-      hours: hrs,
-      isPaid,
-      comment: absComment,
-      requestStatus: 'Pending',
+    if (isNaN(hrs) || hrs <= 0) {
+      setAbsError('Hours per day must be greater than 0.');
+      return;
+    }
+    const endD = absEndDate && absEndDate >= absDate ? absEndDate : absDate;
+
+    if (absSelection === UNPAID_LEAVE_OPTION) {
+      const dates = listDatesInRange(absDate, endD);
+      if (dates.length === 0) {
+        setAbsError('Please select a valid date range.');
+        return;
+      }
+      for (const d of dates) {
+        const res = createAbsenceEntries(company.id, {
+          userIds: [user.id],
+          date: d,
+          absenceType: 'Unpaid Leave',
+          hours: hrs,
+          isPaid: false,
+          comment: absComment,
+          requestStatus: 'Pending',
+          actorRole: user.role,
+          actorName: user.fullName,
+        });
+        if ('error' in res) {
+          setAbsError(res.error);
+          return;
+        }
+      }
+      setShowAbsenceRequestModal(false);
+      setAbsComment('');
+      setRefreshTick(t => t + 1);
+      setStatusMessage('Unpaid Leave request submitted (Pending manager approval).');
+      return;
+    }
+
+    const res = submitPtoRequest(company.id, {
+      userId: user.id,
+      ptoTypeId: absSelection,
+      startDate: absDate,
+      endDate: endD,
+      hoursPerDay: hrs,
+      note: absComment,
     });
-    if (!res.ok) {
+    if ('error' in res) {
       setAbsError(res.error);
       return;
     }
     setShowAbsenceRequestModal(false);
     setAbsComment('');
+    setShowPtoPanel(true);
     setRefreshTick(t => t + 1);
-    setStatusMessage('Absence request submitted (Pending manager approval).');
+    setStatusMessage(
+      `PTO request for ${res.request.totalHours.toFixed(2)} hrs of ${res.request.ptoTypeName} submitted (Pending approval).`
+    );
   };
 
   // Signature helpers
@@ -560,9 +810,11 @@ export default function MyHoursScreen({
       if (workRec?.comment) noteParts.push(workRec.comment);
       otherRecs.forEach(r => {
         if (r.recordType === 'Absence') {
-          noteParts.push(`${r.absenceType || 'Absence'} (${(r.manualHours || 0).toFixed(2)}h)`);
+          noteParts.push(`${r.absenceType || 'Absence'} (${(r.absenceHours || 0).toFixed(2)}h)`);
         } else {
-          noteParts.push(`Manual (${(r.manualHours || 0).toFixed(2)}h)`);
+          noteParts.push(
+            `${r.adjustmentOp || 'Adjustment'} (${(r.adjustmentValue || 0).toFixed(2)})`
+          );
         }
       });
 
@@ -628,158 +880,435 @@ export default function MyHoursScreen({
     }
   };
 
+  const formatDateParts = (dStr: string) => {
+    if (!dStr || !dStr.includes('-')) return { monthShort: '', dayNum: dStr, yearSuffix: '' };
+    const [y, m, d] = dStr.split('-').map(Number);
+    const currentYear = new Date().getFullYear();
+    const dt = new Date(y, m - 1, d);
+    return {
+      monthShort: dt.toLocaleDateString('en-US', { month: 'short' }),
+      dayNum: String(d),
+      yearSuffix: y !== currentYear ? `, ${y}` : '',
+    };
+  };
+
+  const isAdminOrManager = user.role === 'Admin' || user.role === 'Manager';
+
   return (
-    <main className="min-h-screen bg-gray-50 dark:bg-[#0b0f19] text-gray-900 dark:text-gray-100 py-4 sm:py-6 px-2.5 sm:px-5 lg:px-8">
-      <div id="my-hours-sheet-content" className="max-w-7xl mx-auto space-y-4 sm:space-y-6">
-        {/* Top Header for My Hours */}
-        <header className="bg-white dark:bg-slate-900 rounded-2xl p-4 sm:p-5 shadow-sm border border-gray-200/80 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4 print:hidden">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 bg-indigo-600 rounded-xl flex items-center justify-center text-white shadow-sm shrink-0">
-              <Clock className="w-6 h-6" />
-            </div>
-            <div>
-              <h1 className="text-lg sm:text-xl font-bold tracking-tight text-gray-900 dark:text-white leading-tight">
-                My Hours — {company.name}
-              </h1>
-              <p className="text-xs font-medium text-gray-500 dark:text-slate-400">
-                Signed in as <strong>{user.fullName}</strong> ({user.role})
-                {!canEditOwnTime && ' • Read-Only Mode'}
-              </p>
-            </div>
-          </div>
+    <main className="app-canvas-bg min-h-screen text-slate-900 dark:text-slate-100 pb-24 md:pb-12 print:bg-white print:p-0">
+      {/* Clean 3-Zone Top Navigation Bar */}
+      <header className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8 print:hidden">
+        {/* Zone 1: Brand Wordmark */}
+        <button
+          type="button"
+          onClick={() => onNavigate('/')}
+          className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 flex items-center gap-2.5"
+        >
+          <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-xs">
+            <Clock className="w-4 h-4" />
+          </span>
+          <span>Time Sheet Manager</span>
+        </button>
 
-          <div className="flex flex-wrap items-center gap-2 justify-end">
+        {/* Zone 2: Primary Navigation Links (Desktop) */}
+        <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600 dark:text-slate-400">
+          <button
+            type="button"
+            onClick={() => onNavigate('/clock')}
+            className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            Punch Clock
+          </button>
+          <span className="text-indigo-600 dark:text-indigo-400 border-b-2 border-indigo-600 dark:border-indigo-400 py-5 whitespace-nowrap shrink-0">
+            My Hours
+          </span>
+          {isAdminOrManager && (
             <button
               type="button"
-              onClick={() => onNavigate('/clock')}
-              className="min-h-[40px] px-3.5 py-2 text-xs sm:text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              onClick={() => onNavigate('/admin')}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
             >
-              <Clock className="w-4 h-4" />
-              <span>Go to Punch Clock</span>
+              Admin Console
             </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate('/account')}
+            className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            Account
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/')}
+            className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            Web Sheet
+          </button>
+        </nav>
 
-            {user.permissions.allowAddEntryRequest && (
-              <button
-                type="button"
-                onClick={() => setShowEntryRequestModal(true)}
-                className="min-h-[40px] px-3 py-2 text-xs font-semibold text-gray-700 dark:text-slate-200 bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 rounded-xl transition-colors flex items-center gap-1 whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Entry Request</span>
-              </button>
-            )}
+        {/* Zone 3: Account Sign Out / Theme */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              await signOutCloudWorkspace();
+              signOutSession();
+              onSignOut();
+            }}
+            className="min-h-[40px] px-3.5 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5 text-rose-500" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </header>
 
-            {user.permissions.allowAddAbsenceRequest && (
-              <button
-                type="button"
-                onClick={() => setShowAbsenceRequestModal(true)}
-                className="min-h-[40px] px-3 py-2 text-xs font-semibold text-gray-700 dark:text-slate-200 bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 rounded-xl transition-colors flex items-center gap-1 whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Absence Request</span>
-              </button>
-            )}
-
-            {showEmployeeApprove && (
-              <button
-                type="button"
-                onClick={handleApproveMyTimecard}
-                className="min-h-[40px] px-3.5 py-2 text-xs font-bold text-emerald-800 bg-emerald-100 hover:bg-emerald-200 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <CheckCircle2 className="w-4 h-4 text-emerald-700" />
-                <span>Approve My Timecard</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleExportPDF}
-              disabled={isGeneratingPDF}
-              title="Download formatted A4 PDF timesheet"
-              className="min-h-[40px] px-3 py-2 text-xs font-semibold text-gray-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl hover:bg-gray-50 flex items-center gap-1.5 whitespace-nowrap"
-            >
-              {isGeneratingPDF ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Download className="w-4 h-4" />
-              )}
-              <span>Export PDF</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handlePrint}
-              disabled={isGeneratingPDF}
-              title="Print timesheet and save PDF copy"
-              className="min-h-[40px] px-3 py-2 text-xs font-semibold text-gray-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl hover:bg-gray-50 flex items-center gap-1.5 whitespace-nowrap"
-            >
-              {isGeneratingPDF ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Printer className="w-4 h-4" />
-              )}
-              <span>Print</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onNavigate('/')}
-              className="min-h-[40px] px-3 py-2 text-xs font-semibold text-gray-600 dark:text-slate-300 hover:text-gray-900 rounded-xl flex items-center gap-1 whitespace-nowrap"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Exit to Timesheet</span>
-            </button>
-
-            {isAllowedBusinessPayUser && (
-              <button
-                type="button"
-                onClick={() => setShowSettingsModal(true)}
-                title="Settings & Optional Hourly Wage"
-                className="min-h-[40px] px-3 py-2 text-xs font-semibold text-gray-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl hover:bg-gray-50 flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <Settings className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                <span>Settings</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                signOutSession();
-                onSignOut();
-              }}
-              className="min-h-[40px] px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-xl flex items-center gap-1 whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
-            </button>
-          </div>
-        </header>
-
+      <div id="my-hours-sheet-content" className="max-w-7xl mx-auto px-3 sm:px-5 lg:px-8 py-4 sm:py-6 space-y-4 sm:space-y-6 print:p-0 print:max-w-full">
+        <SyncStatusBanner />
         {statusMessage && (
-          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-semibold text-emerald-800 flex items-center justify-between">
-            <span>{statusMessage}</span>
-            <button onClick={() => setStatusMessage('')} className="text-emerald-600 hover:text-emerald-900">
+          <div
+            role="status"
+            className="p-3.5 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/80 rounded-2xl text-xs sm:text-sm font-semibold text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-3 print:hidden"
+          >
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>{statusMessage}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStatusMessage('')}
+              className="p-1 rounded-lg text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+              aria-label="Dismiss status message"
+            >
               <X className="w-4 h-4" />
             </button>
           </div>
         )}
 
-        {/* Main Sheet Card (Reusing Landing Sheet Design per G1) */}
-        <div className="bg-white dark:bg-slate-900 shadow-sm rounded-2xl p-4 sm:p-6 lg:p-8 border border-gray-200/80 dark:border-slate-800">
+        {errorMessage && (
+          <div
+            role="alert"
+            className="p-3.5 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/80 rounded-2xl text-xs sm:text-sm font-semibold text-rose-800 dark:text-rose-200 flex items-center justify-between gap-3 print:hidden"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+              <span>{errorMessage}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorMessage('')}
+              className="p-1 rounded-lg text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+              aria-label="Dismiss error message"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Main Sheet Card */}
+        <div className="bg-white dark:bg-slate-900 shadow-xs rounded-2xl p-4 sm:p-6 lg:p-8 border border-slate-200/80 dark:border-slate-800 print:shadow-none print:border-none print:p-0">
+          {/* Workspace Context & Action Toolbar (Below Header, Hidden on Print) */}
+          <div className="mb-6 pb-4 border-b border-slate-100 dark:border-slate-800/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3 print:hidden">
+            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+              <span className="font-bold text-slate-900 dark:text-white">{user.fullName}</span>
+              <span aria-hidden="true">·</span>
+              <span>{user.role}</span>
+              <span aria-hidden="true">·</span>
+              <span>{company.name}</span>
+              {!canEditOwnTime && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-amber-600 dark:text-amber-400 font-semibold">Read-Only Timecard</span>
+                </>
+              )}
+              {editLockBanner && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    title={EDIT_LOCK_TOOLTIP}
+                    className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold"
+                  >
+                    <Lock className="w-3 h-3 shrink-0" />
+                    <span>{editLockBanner}</span>
+                  </span>
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('/clock')}
+                className="min-h-[40px] px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Punch Clock</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowPtoPanel(v => !v)}
+                className={`min-h-[40px] px-3 py-2 text-xs font-semibold rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  showPtoPanel
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700'
+                }`}
+              >
+                <Palmtree className="w-3.5 h-3.5" />
+                <span>PTO Balances</span>
+              </button>
+
+              {user.permissions.allowAddEntryRequest && (
+                <button
+                  type="button"
+                  onClick={() => setShowEntryRequestModal(true)}
+                  className="min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Entry Request</span>
+                </button>
+              )}
+
+              {canRequestPtoOrAbsence && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAbsEndDate(absDate);
+                    setAbsError('');
+                    setShowAbsenceRequestModal(true);
+                  }}
+                  className="min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Absence / PTO Request</span>
+                </button>
+              )}
+
+              {showEmployeeApprove && (
+                <button
+                  type="button"
+                  onClick={handleApproveMyTimecard}
+                  disabled={allApprovableEditLocked}
+                  title={allApprovableEditLocked ? EDIT_LOCK_TOOLTIP : undefined}
+                  className="min-h-[40px] px-3.5 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/80 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Approve Timecard</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleExportPDF}
+                disabled={isGeneratingPDF}
+                title="Download formatted A4 PDF timesheet"
+                className="hidden sm:flex min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                {isGeneratingPDF ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>Export PDF</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handlePrint}
+                disabled={isGeneratingPDF}
+                title="Print timesheet and save PDF copy"
+                className="hidden sm:flex min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                {isGeneratingPDF ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Printer className="w-3.5 h-3.5" />
+                )}
+                <span>Print</span>
+              </button>
+
+              {isAllowedBusinessPayUser && (
+                <button
+                  type="button"
+                  onClick={() => setShowSettingsModal(true)}
+                  title="Compensation & Wage Settings"
+                  className="min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Settings className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Wage Settings</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Collapsible Employee PTO Balances & Submitted Requests Panel (Phase 2 Part D) */}
+          {showPtoPanel && (
+            <div className="mb-6 p-4 rounded-2xl bg-slate-50/90 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 space-y-4 print:hidden">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <Palmtree className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                    My PTO Balances (Carryover + Accrued − Used = Balance)
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2">
+                  {canRequestPtoOrAbsence && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAbsEndDate(absDate);
+                        setAbsError('');
+                        setShowAbsenceRequestModal(true);
+                      }}
+                      className="px-2.5 py-1 rounded-lg text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800"
+                    >
+                      + Request PTO
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowPtoPanel(false)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    aria-label="Close PTO panel"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900">
+                <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 font-semibold">
+                    <tr>
+                      <th className="px-3 py-2 text-left">PTO Type</th>
+                      <th className="px-3 py-2 text-right">Carryover</th>
+                      <th className="px-3 py-2 text-right">Accrued</th>
+                      <th className="px-3 py-2 text-right">Used</th>
+                      <th className="px-3 py-2 text-right">Available Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {ptoBalances.map(b => (
+                      <tr key={b.ptoTypeId}>
+                        <td className="px-3 py-2 font-semibold text-slate-800 dark:text-slate-200">
+                          {b.ptoTypeName}{' '}
+                          <span className="text-[10px] font-normal text-slate-400">
+                            ({b.paidDefault ? 'Paid' : 'Unpaid'})
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          {b.carryover.toFixed(2)}h
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          {b.accrued.toFixed(2)}h
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          {b.used.toFixed(2)}h
+                        </td>
+                        <td
+                          className={`px-3 py-2 text-right font-mono tabular-nums font-bold ${
+                            b.balance < 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {b.balance.toFixed(2)}h
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {myPtoRequests.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                    Recent PTO Requests
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900 text-xs">
+                    {myPtoRequests.slice(0, 6).map(req => (
+                      <div
+                        key={req.id}
+                        className="px-3 py-2 flex items-center justify-between gap-2 flex-wrap"
+                      >
+                        <div className="text-slate-700 dark:text-slate-300">
+                          <strong className="font-bold text-slate-900 dark:text-white">
+                            {req.ptoTypeName}
+                          </strong>{' '}
+                          ·{' '}
+                          <span className="font-mono tabular-nums">
+                            {formatDateDisplay(req.startDate, company.dateFormat)}
+                            {req.endDate !== req.startDate
+                              ? ` – ${formatDateDisplay(req.endDate, company.dateFormat)}`
+                              : ''}
+                          </span>{' '}
+                          ·{' '}
+                          <span className="font-mono tabular-nums font-semibold">
+                            {req.totalHours.toFixed(2)} hrs
+                          </span>
+                          {req.note ? ` · ${req.note}` : ''}
+                        </div>
+                        <span
+                          className={`font-bold ${
+                            req.status === 'Approved'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : req.status === 'Denied'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {req.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Required Employee Edit Note Bar when Company Policy Requires It (Phase 2 Part G2) */}
+          {canEditOwnTime && company.employeeEditNoteEnabled && (
+            <div className="mb-5 p-3.5 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-800/70 flex flex-col sm:flex-row sm:items-center gap-2.5 print:hidden">
+              <div className="text-xs font-semibold text-indigo-900 dark:text-indigo-200 shrink-0">
+                Required Edit Note{' '}
+                <span className="text-indigo-600 dark:text-indigo-400 font-normal">
+                  (retained {company.employeeEditNoteRetainDays ?? 45} days):
+                </span>
+              </div>
+              <input
+                ref={editNoteInputRef}
+                type="text"
+                value={employeeEditNoteDraft}
+                onChange={e => setEmployeeEditNoteDraft(e.target.value)}
+                placeholder="Enter reason before editing an existing timecard row..."
+                className="flex-1 min-h-[38px] px-3 py-1.5 text-xs border border-indigo-200 dark:border-indigo-800 rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          )}
+
           <div className="text-center mb-6 sm:mb-8">
-            <h2 className="text-2xl sm:text-3xl font-extrabold text-gray-900 dark:text-white tracking-tight">
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight text-balance">
               {company.name}
-            </h2>
-            <p className="text-sm font-medium text-gray-500 dark:text-slate-400 mt-1 uppercase tracking-wider">
-              EMPLOYEE TIME SHEET • {company.payPeriodType.toUpperCase()} PERIOD
+            </h1>
+            <p className="text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400 mt-1">
+              Employee Timecard · {company.payPeriodType} Period · {periodRangeLabel}
             </p>
           </div>
 
           {/* Employee Info Header: Fixed Employee Name (read-only), Email, Period Starting */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6 mb-6 sm:mb-8 pb-6 border-b border-gray-200/80 dark:border-slate-800">
-            <div className="space-y-1">
-              <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-6 mb-6 sm:mb-8 pb-6 border-b border-slate-200/80 dark:border-slate-800">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
                 Employee Name
               </label>
               <input
@@ -787,29 +1316,29 @@ export default function MyHoursScreen({
                 value={user.fullName}
                 readOnly
                 disabled
-                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold text-gray-900 dark:text-white bg-gray-100 dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl cursor-not-allowed"
+                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold text-slate-900 dark:text-white bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl cursor-not-allowed"
               />
             </div>
 
-            <div className="space-y-1">
-              <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
-                Your Email (for CC)
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
+                Account Email
               </label>
               <input
                 type="email"
                 value={user.email}
                 readOnly
                 disabled
-                className="w-full min-h-[44px] px-3.5 py-2 text-base font-medium text-gray-900 dark:text-white bg-gray-100 dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl cursor-not-allowed"
+                className="w-full min-h-[44px] px-3.5 py-2 text-base font-medium text-slate-900 dark:text-white bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl cursor-not-allowed"
               />
             </div>
 
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
                   Period Starting
                 </label>
-                <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                <span className="text-xs font-semibold font-mono tabular-nums text-indigo-600 dark:text-indigo-400">
                   {periodRangeLabel}
                 </span>
               </div>
@@ -817,56 +1346,399 @@ export default function MyHoursScreen({
                 type="date"
                 value={periodStart}
                 onChange={e => setPeriodStart(e.target.value)}
-                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold text-gray-900 dark:text-white bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500"
+                className="w-full min-h-[44px] px-3.5 py-2 text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white bg-slate-50/60 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500"
               />
             </div>
           </div>
 
-          {/* Mobile Summary Strip (Visible on Mobile) */}
-          <div className="md:hidden mb-4 p-3 rounded-xl border border-gray-200 dark:border-slate-800 bg-gray-50/80 dark:bg-slate-800/60 flex items-center justify-between gap-2 print:hidden">
-            <div className="text-xs font-bold text-gray-700 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
-              <span>
-                Period Total:{' '}
-                <strong
-                  className={
-                    isOvertimeStatus
-                      ? 'text-rose-600 dark:text-rose-400 font-black'
-                      : 'text-indigo-600 dark:text-indigo-400 font-black'
-                  }
+          {/* =========================================================================
+              MOBILE VIEW (<768px): HORIZONTAL DATE SCROLLER + COLLAPSIBLE DAY CARDS
+              ========================================================================= */}
+          <div className="md:hidden print:hidden mb-8">
+            <div className="mb-3 flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
+                <span>
+                  Total{' '}
+                  <strong
+                    className={`font-mono tabular-nums font-extrabold ${
+                      isOvertimeStatus
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-indigo-600 dark:text-indigo-400'
+                    }`}
+                  >
+                    {formatHours(periodSummary.totalHours, company.timeTotalsFormat)}h
+                  </strong>
+                </span>
+                {isOvertimeStatus && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-rose-600 dark:text-rose-400 font-mono tabular-nums font-bold">
+                      +{formatHours(overtimeDisplayHours, company.timeTotalsFormat)} OT
+                    </span>
+                  </>
+                )}
+                {isAllowedBusinessPayUser && parsedHourlyWage > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-700 dark:text-emerald-400 font-mono tabular-nums font-bold">
+                      {company.currencySymbol}
+                      {grossPayTotal.toLocaleString('en-US', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {todayRowIndex >= 0 && (
+                  <button
+                    type="button"
+                    onClick={() => jumpToMobileDay(todayRowIndex)}
+                    className="min-h-[44px] px-3 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-900/40 rounded-xl border border-indigo-200/80 dark:border-indigo-800 flex items-center gap-1.5 active:scale-95 whitespace-nowrap shrink-0"
+                  >
+                    <Calendar className="w-3.5 h-3.5" />
+                    <span>Today</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (expandedMobileDays.length === periodDates.length) {
+                      setExpandedMobileDays([]);
+                    } else {
+                      setExpandedMobileDays(periodDates.map((_, idx) => idx));
+                    }
+                  }}
+                  className="min-h-[44px] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-xl active:scale-95 whitespace-nowrap shrink-0"
                 >
-                  {formatHours(periodSummary.totalHours, company.timeTotalsFormat)}
-                </strong>{' '}
-                hrs
-              </span>
-              {isOvertimeStatus && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800 text-[10px] font-extrabold uppercase">
-                  <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
-                  <span>+{formatHours(overtimeDisplayHours, company.timeTotalsFormat)} OT</span>
-                </span>
-              )}
-              {isAllowedBusinessPayUser && parsedHourlyWage > 0 && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 text-[10px] font-extrabold">
-                  <span>
-                    Gross: {company.currencySymbol}
-                    {grossPayTotal.toLocaleString('en-US', {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </span>
-                </span>
-              )}
+                  {expandedMobileDays.length === periodDates.length ? 'Collapse All' : 'Expand All'}
+                </button>
+              </div>
+            </div>
+
+            {/* Horizontal Date Scroller */}
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-3 mb-2 -mx-1 px-1"
+              aria-label="Jump to day in period"
+            >
+              {periodDates.map(({ date: dStr, dayName }, idx) => {
+                const isToday = dStr === todayISO;
+                const isOpen = expandedMobileDays.includes(idx);
+                const dayRecs = userPeriodRecords.filter(r => r.date === dStr);
+                const hasLogged = dayRecs.length > 0;
+                const { dayNum } = formatDateParts(dStr);
+                return (
+                  <button
+                    key={`mobile-scroller-${dStr}`}
+                    type="button"
+                    onClick={() => jumpToMobileDay(idx)}
+                    className={`min-w-[50px] min-h-[54px] px-2.5 py-1.5 rounded-xl flex flex-col items-center justify-center shrink-0 transition-all active:scale-95 border ${
+                      isToday
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                        : isOpen
+                          ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                          : hasLogged
+                            ? 'bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
+                            : 'bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-400 border-slate-200/80 dark:border-slate-700/80'
+                    }`}
+                  >
+                    <span className="text-[10px] font-semibold opacity-80 leading-none">
+                      {dayName.slice(0, 3)}
+                    </span>
+                    <span className="text-sm font-extrabold font-mono tabular-nums mt-1 leading-none">
+                      {dayNum}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Mobile Day Accordion Cards */}
+            <div className="space-y-3">
+              {periodDates.map(({ date: dStr, dayName }, rowIdx) => {
+                const isToday = dStr === todayISO;
+                const isExpanded = expandedMobileDays.includes(rowIdx);
+                const holiday = holidayMap[dStr];
+                const dayRecords = userPeriodRecords.filter(r => r.date === dStr);
+                const workRec = dayRecords.find(r => r.recordType === 'Work');
+                const otherRecs = dayRecords.filter(r => r.recordType !== 'Work');
+
+                const isEditLocked = isRecordEditLocked(
+                  workRec ?? { date: dStr },
+                  company,
+                  todayISO
+                );
+                const isApprovedLocked = workRec
+                  ? isRecordFullyApproved(workRec, company)
+                  : false;
+                const isLocked = isEditLocked || isApprovedLocked;
+                const lockReasonTitle = isEditLocked
+                  ? EDIT_LOCK_TOOLTIP
+                  : 'Fully approved records are locked — unapprove to edit.';
+                const isPendingReq = workRec?.requestStatus === 'Pending';
+                const rowEditable = canEditOwnTime && !isLocked && !isPendingReq;
+                const dayWarn = getWorkDayValidationWarning(workRec);
+                const dayShifts = periodScheduledShiftsByDate[dStr] || [];
+
+                const evalWork = workRec ? evaluatedMap.get(workRec.id) : undefined;
+                const otherHours = otherRecs.reduce((acc, r) => {
+                  const ev = evaluatedMap.get(r.id);
+                  return acc + (ev ? ev.totalHours : 0);
+                }, 0);
+                const totalDayHours = (evalWork ? evalWork.totalHours : 0) + otherHours;
+                const { monthShort, dayNum, yearSuffix } = formatDateParts(dStr);
+
+                return (
+                  <div
+                    key={`mobile-card-${dStr}`}
+                    ref={el => {
+                      mobileDayCardRefs.current[rowIdx] = el;
+                    }}
+                    className={`bg-white dark:bg-slate-800/90 rounded-2xl transition-all ${
+                      isToday
+                        ? 'border-2 border-indigo-600 dark:border-indigo-500 ring-2 ring-indigo-500/15'
+                        : dayWarn
+                          ? 'border border-amber-400 dark:border-amber-600/80'
+                          : 'border border-slate-200/90 dark:border-slate-700/80'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleMobileDay(rowIdx)}
+                      className="w-full min-h-[54px] p-3.5 flex items-center justify-between text-left focus:outline-none"
+                    >
+                      <div className="flex items-baseline gap-2 flex-wrap">
+                        <span className="text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
+                          {dayName}
+                        </span>
+                        <span className="inline-flex items-baseline gap-1">
+                          <span className="text-sm font-semibold text-slate-500 dark:text-slate-400">
+                            {monthShort}
+                          </span>
+                          <span className="text-lg font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
+                            {dayNum}
+                          </span>
+                          {yearSuffix && (
+                            <span className="text-xs font-semibold text-slate-400">{yearSuffix}</span>
+                          )}
+                        </span>
+                        {isToday && (
+                          <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                            · Today
+                          </span>
+                        )}
+                        {holiday && (
+                          <span className="text-xs font-semibold text-violet-600 dark:text-violet-400">
+                            · {holiday.name}
+                          </span>
+                        )}
+                        {dayShifts.map(sh => (
+                          <span
+                            key={sh.id}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400"
+                          >
+                            <CalendarClock className="w-3 h-3 shrink-0" />
+                            <span>{sh.name}</span>
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {isLocked && (
+                          <span title={lockReasonTitle} className="inline-flex items-center">
+                            <Lock
+                              className={`w-3.5 h-3.5 ${
+                                isEditLocked
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            />
+                          </span>
+                        )}
+                        {isPendingReq && (
+                          <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                            Pending
+                          </span>
+                        )}
+                        <span
+                          className={`text-xs font-extrabold font-mono tabular-nums ${
+                            totalDayHours > 0
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                        >
+                          {workRec?.workingNow
+                            ? 'Active'
+                            : `${formatHours(totalDayHours, company.timeTotalsFormat)} hrs`}
+                        </span>
+                        <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-700/60 flex items-center justify-center text-slate-500 dark:text-slate-300">
+                          {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </div>
+                      </div>
+                    </button>
+
+                    {!isExpanded && (workRec?.timeIn || workRec?.timeOut || otherRecs.length > 0) && (
+                      <div className="px-3.5 pb-3 pt-2 border-t border-slate-100 dark:border-slate-700/50 text-xs text-slate-600 dark:text-slate-300 flex items-center justify-between flex-wrap gap-2">
+                        <div className="flex items-center gap-3 font-mono tabular-nums">
+                          {workRec && (
+                            <>
+                              <span>In: <strong className="text-slate-900 dark:text-white">{workRec.timeIn || '—'}</strong></span>
+                              <span>Out: <strong className="text-slate-900 dark:text-white">{workRec.timeOut || '—'}</strong></span>
+                            </>
+                          )}
+                          {otherRecs.map(or => (
+                            <span key={or.id} className="text-indigo-600 dark:text-indigo-300 font-sans font-semibold">
+                              {or.recordType === 'Absence' ? or.absenceType : 'Adjustment'}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {isExpanded && (
+                      <div className="p-3.5 pt-3 border-t border-slate-100 dark:border-slate-700/60 space-y-3">
+                        {/* Time In / Time Out (Crisp White) */}
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                            <label className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1 mb-1">
+                              <LogIn className="w-3 h-3 shrink-0" />
+                              <span>Time In</span>
+                            </label>
+                            <input
+                              type="time"
+                              value={workRec?.timeIn || ''}
+                              disabled={!rowEditable}
+                              readOnly={!rowEditable}
+                              title={isLocked ? lockReasonTitle : undefined}
+                              onChange={e => handleWorkFieldEdit(dStr, workRec, 'timeIn', e.target.value)}
+                              className="mobile-time-input time-input-mono w-full min-h-[40px] text-lg font-black font-mono tabular-nums text-slate-900 dark:text-white bg-transparent border-none p-0 focus:ring-0 disabled:opacity-60"
+                            />
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                            <label className="text-[11px] font-bold text-rose-700 dark:text-rose-400 flex items-center gap-1 mb-1">
+                              <LogOut className="w-3 h-3 shrink-0" />
+                              <span>Time Out</span>
+                            </label>
+                            <input
+                              type="time"
+                              value={workRec?.timeOut || ''}
+                              disabled={!rowEditable}
+                              readOnly={!rowEditable}
+                              title={isLocked ? lockReasonTitle : undefined}
+                              onChange={e => handleWorkFieldEdit(dStr, workRec, 'timeOut', e.target.value)}
+                              className="mobile-time-input time-input-mono w-full min-h-[40px] text-lg font-black font-mono tabular-nums text-slate-900 dark:text-white bg-transparent border-none p-0 focus:ring-0 disabled:opacity-60"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Lunch Start / Lunch End (Strict #FEF9C3 Light Yellow) */}
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div className="p-2.5 rounded-xl bg-[#FEF9C3] dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70">
+                            <label className="text-[11px] font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1 mb-1">
+                              <Utensils className="w-3 h-3 shrink-0" />
+                              <span>Lunch Start</span>
+                            </label>
+                            <input
+                              type="time"
+                              value={workRec?.lunchStart || ''}
+                              disabled={!rowEditable}
+                              readOnly={!rowEditable}
+                              title={isLocked ? lockReasonTitle : undefined}
+                              onChange={e => handleWorkFieldEdit(dStr, workRec, 'lunchStart', e.target.value)}
+                              className="mobile-time-input time-input-mono w-full min-h-[38px] text-base font-bold font-mono tabular-nums text-slate-900 dark:text-amber-100 bg-transparent border-none p-0 focus:ring-0 disabled:opacity-60"
+                            />
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-[#FEF9C3] dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70">
+                            <label className="text-[11px] font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1 mb-1">
+                              <Utensils className="w-3 h-3 shrink-0" />
+                              <span>Lunch End</span>
+                            </label>
+                            <input
+                              type="time"
+                              value={workRec?.lunchEnd || ''}
+                              disabled={!rowEditable}
+                              readOnly={!rowEditable}
+                              title={isLocked ? lockReasonTitle : undefined}
+                              onChange={e => handleWorkFieldEdit(dStr, workRec, 'lunchEnd', e.target.value)}
+                              className="mobile-time-input time-input-mono w-full min-h-[38px] text-base font-bold font-mono tabular-nums text-slate-900 dark:text-amber-100 bg-transparent border-none p-0 focus:ring-0 disabled:opacity-60"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Notes & Absences */}
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                            Shift Notes
+                          </label>
+                          <input
+                            type="text"
+                            value={workRec?.comment || ''}
+                            disabled={!rowEditable}
+                            readOnly={!rowEditable}
+                            title={isLocked ? lockReasonTitle : undefined}
+                            placeholder="Add shift note..."
+                            onChange={e => handleWorkFieldEdit(dStr, workRec, 'comment', e.target.value)}
+                            className="w-full min-h-[42px] px-3 py-2 text-sm text-slate-900 dark:text-white bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
+                          />
+                          {workRec?.employeeEditNote && (
+                            <p className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 mt-1">
+                              Edit note: {workRec.employeeEditNote}
+                            </p>
+                          )}
+                        </div>
+
+                        {otherRecs.length > 0 && (
+                          <div className="space-y-1 pt-1">
+                            {otherRecs.map(or => (
+                              <div
+                                key={or.id}
+                                className="text-xs font-medium text-indigo-700 dark:text-indigo-300 flex items-center justify-between gap-2"
+                              >
+                                <span>
+                                  {or.recordType === 'Absence'
+                                    ? `${or.absenceType}: ${formatHours(or.absenceHours || 0, company.timeTotalsFormat)}h (${or.isPaid ? 'Paid' : 'Unpaid'})`
+                                    : `Adjustment: ${or.adjustmentOp === 'Deduction' ? '-' : '+'}${or.adjustmentValue} ${or.adjustmentType}`}
+                                  {or.comment ? ` · ${or.comment}` : ''}
+                                </span>
+                                {or.requestStatus === 'Pending' && (
+                                  <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                                    Pending
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {dayWarn && (
+                          <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span>{dayWarn}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
 
-          {/* 7-column Grid with exact landing page colors & fonts */}
-          <div className="overflow-x-auto mb-8 border border-gray-200 dark:border-slate-800 rounded-2xl bg-white dark:bg-slate-900">
-            <table className="w-full min-w-[720px] md:min-w-0 md:table-fixed divide-y divide-gray-200 dark:divide-slate-800">
-              <thead className="bg-gray-50/80 dark:bg-slate-800/60">
+          {/* =========================================================================
+              DESKTOP & PRINT 8-COLUMN TABLE VIEW (>=768px & Print)
+              ========================================================================= */}
+          <div className="hidden md:block print:block overflow-x-auto print:overflow-visible mb-8 border border-slate-200 dark:border-slate-800 rounded-2xl print:border-none print:rounded-none bg-white dark:bg-slate-900">
+            <table className="w-full table-fixed divide-y divide-slate-200 dark:divide-slate-800 print:divide-gray-800">
+              <thead className="bg-slate-50/80 dark:bg-slate-800/60 print:bg-transparent">
                 <tr>
-                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-gray-600 dark:text-slate-300 uppercase tracking-wider w-[12%]">
+                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-[13%]">
                     Date
                   </th>
-                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider w-[14.5%] bg-white dark:bg-slate-900">
+                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider w-[14%] bg-white dark:bg-slate-900">
                     <span className="flex items-center gap-1">
                       <LogIn className="w-3.5 h-3.5 text-emerald-600 shrink-0 inline" />
                       <span>Time In</span>
@@ -884,7 +1756,7 @@ export default function MyHoursScreen({
                       <span className="truncate">Lunch End</span>
                     </span>
                   </th>
-                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-rose-700 dark:text-rose-400 uppercase tracking-wider w-[14.5%] bg-white dark:bg-slate-900">
+                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-rose-700 dark:text-rose-400 uppercase tracking-wider w-[14%] bg-white dark:bg-slate-900">
                     {(() => {
                       const todayWorkRec = userPeriodRecords.find(
                         r => r.date === todayISO && r.recordType === 'Work'
@@ -908,18 +1780,18 @@ export default function MyHoursScreen({
                       );
                     })()}
                   </th>
-                  <th className="px-2 py-3 text-center text-xs font-extrabold text-gray-900 dark:text-white uppercase tracking-wider w-[9.5%] bg-white dark:bg-slate-900">
+                  <th className="px-2 py-3 text-center text-xs font-extrabold text-slate-900 dark:text-white uppercase tracking-wider w-[9.5%] bg-white dark:bg-slate-900">
                     Total Hrs
                   </th>
                   <th className="px-2 py-3 text-center text-xs font-extrabold text-emerald-800 dark:text-emerald-300 uppercase tracking-wider w-[10.5%] bg-white dark:bg-slate-900">
                     Total Pay
                   </th>
-                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-gray-600 dark:text-slate-300 uppercase tracking-wider w-[14%] bg-white dark:bg-slate-900">
+                  <th className="px-2.5 lg:px-3 py-3 text-left text-xs font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-[14%] bg-white dark:bg-slate-900">
                     Notes
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-200 dark:divide-slate-800">
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 print:divide-gray-800">
                 {periodDates.map(({ date: dStr, dayName }, rowIdx) => {
                   const isToday = dStr === todayISO;
                   const holiday = holidayMap[dStr];
@@ -927,11 +1799,23 @@ export default function MyHoursScreen({
                   const workRec = dayRecords.find(r => r.recordType === 'Work');
                   const otherRecs = dayRecords.filter(r => r.recordType !== 'Work');
 
-                  const isLocked = workRec ? isRecordFullyApproved(workRec, company) : false;
+                  const isEditLocked = isRecordEditLocked(
+                    workRec ?? { date: dStr },
+                    company,
+                    todayISO
+                  );
+                  const isApprovedLocked = workRec
+                    ? isRecordFullyApproved(workRec, company)
+                    : false;
+                  const isLocked = isEditLocked || isApprovedLocked;
+                  const lockReasonTitle = isEditLocked
+                    ? EDIT_LOCK_TOOLTIP
+                    : 'Fully approved records are locked — unapprove to edit.';
                   const isPendingReq = workRec?.requestStatus === 'Pending';
                   const rowEditable = canEditOwnTime && !isLocked && !isPendingReq;
                   const trimmedNote = workRec?.comment ? workRec.comment.trim() : '';
                   const hasNote = trimmedNote.length > 0;
+                  const dayShifts = periodScheduledShiftsByDate[dStr] || [];
 
                   const evalWork = workRec ? evaluatedMap.get(workRec.id) : undefined;
                   const otherHours = otherRecs.reduce((acc, r) => {
@@ -943,7 +1827,7 @@ export default function MyHoursScreen({
                   return (
                     <tr
                       key={dStr}
-                      className={`hover:bg-gray-50/60 dark:hover:bg-slate-800/40 transition-colors ${
+                      className={`hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors ${
                         isToday
                           ? 'today-row-glow bg-indigo-50/40 dark:bg-indigo-950/30'
                           : holiday
@@ -951,23 +1835,23 @@ export default function MyHoursScreen({
                             : ''
                       }`}
                     >
-                      {/* DATE */}
+                      {/* DATE (Clean cell without thick border-l-4 or animate-pulse) */}
                       <td
                         className={`px-2.5 lg:px-3 py-2.5 align-middle ${
                           isToday
-                            ? 'bg-indigo-50/40 dark:bg-indigo-950/30 border-l-4 border-l-indigo-600 dark:border-l-indigo-400'
+                            ? 'bg-indigo-50/45 dark:bg-indigo-950/35 print:bg-white'
                             : holiday
-                              ? 'bg-violet-50/45 dark:bg-violet-950/25 border-l-4 border-l-violet-500 dark:border-l-violet-400'
+                              ? 'bg-violet-50/40 dark:bg-violet-950/25 print:bg-white'
                               : 'bg-white dark:bg-slate-900'
                         }`}
                       >
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-lg lg:text-xl xl:text-[22px] font-black text-gray-900 dark:text-white tracking-tight leading-none">
+                          <span className="text-lg lg:text-xl xl:text-[22px] font-black text-slate-900 dark:text-white tracking-tight leading-none">
                             {dayName.slice(0, 3)}
                           </span>
                           {isToday && (
-                            <span className="text-[10px] font-extrabold bg-indigo-600 text-white px-2 py-0.5 rounded-full uppercase shadow-xs ring-2 ring-indigo-400/50 animate-pulse">
-                              Today
+                            <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 print:hidden">
+                              · Today
                             </span>
                           )}
                           {hasNote && (
@@ -977,14 +1861,13 @@ export default function MyHoursScreen({
                               aria-describedby={`myhours-date-note-tooltip-${rowIdx}`}
                               className="group/date-note relative inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/70 text-[10px] font-bold cursor-help focus:outline-none focus:ring-2 focus:ring-indigo-500 print:hidden"
                             >
-                              <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 dark:bg-indigo-400 shrink-0" aria-hidden="true" />
                               <FileText className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                               <span
                                 id={`myhours-date-note-tooltip-${rowIdx}`}
                                 role="tooltip"
                                 className={`pointer-events-none absolute left-0 ${
                                   rowIdx === 0 ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
-                                } z-40 w-56 max-w-xs p-2.5 rounded-xl bg-gray-900 dark:bg-slate-800 text-white text-xs font-medium leading-relaxed shadow-xl border border-gray-700 dark:border-slate-600 opacity-0 invisible group-hover/date-note:opacity-100 group-hover/date-note:visible group-focus-within/date-note:opacity-100 group-focus-within/date-note:visible transition-all duration-150 whitespace-normal break-words`}
+                                } z-40 w-56 max-w-xs p-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-medium leading-relaxed shadow-xl border border-slate-700 dark:border-slate-600 opacity-0 invisible group-hover/date-note:opacity-100 group-hover/date-note:visible group-focus-within/date-note:opacity-100 group-focus-within/date-note:visible transition-all duration-150 whitespace-normal break-words`}
                               >
                                 <span className="block text-[10px] font-extrabold uppercase tracking-wider text-indigo-300 mb-0.5">
                                   {dayName} Note
@@ -996,50 +1879,55 @@ export default function MyHoursScreen({
                           {holiday && (
                             <span
                               title={`Public Holiday: ${holiday.name}`}
-                              className="inline-flex items-center gap-1 text-[10px] font-extrabold bg-violet-100 dark:bg-violet-950/80 text-violet-800 dark:text-violet-200 border border-violet-300 dark:border-violet-700 px-1.5 py-0.5 rounded-md max-w-full truncate"
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-violet-700 dark:text-violet-300 max-w-full truncate"
                             >
-                              <Calendar className="w-2.5 h-2.5 text-violet-600 dark:text-violet-400 shrink-0" />
+                              <Calendar className="w-2.5 h-2.5 shrink-0" />
                               <span className="truncate">{holiday.name}</span>
                             </span>
                           )}
+                          {dayShifts.map(sh => (
+                            <span
+                              key={sh.id}
+                              title={`Scheduled Shift: ${sh.name} (${formatTimeDisplay(sh.startTime, company.timeFormat)} – ${formatTimeDisplay(sh.stopTime, company.timeFormat)})`}
+                              className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 dark:text-indigo-400 print:hidden max-w-full truncate"
+                            >
+                              <CalendarClock className="w-2.5 h-2.5 shrink-0" />
+                              <span className="truncate">{sh.name}</span>
+                            </span>
+                          ))}
                           {isLocked && (
                             <span
-                              title="Fully approved records are locked — unapprove to edit."
-                              className="text-[10px] font-semibold text-emerald-700 flex items-center gap-0.5"
+                              title={lockReasonTitle}
+                              className={`text-[10px] font-semibold flex items-center gap-0.5 print:hidden ${
+                                isEditLocked
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                              }`}
                             >
-                              <Lock className="w-3 h-3" /> Locked
+                              <Lock className="w-3 h-3" />{' '}
+                              {isEditLocked ? 'Edit Locked' : 'Locked'}
                             </span>
                           )}
                           {isPendingReq && (
-                            <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">
-                              Pending
+                            <span className="text-[10px] font-bold text-amber-700 dark:text-amber-400">
+                              · Pending
                             </span>
                           )}
                         </div>
                         <div className="mt-1 leading-none">
                           {(() => {
-                            if (!dStr || !dStr.includes('-')) {
-                              return (
-                                <span className="text-lg lg:text-xl font-black text-gray-900 dark:text-white">
-                                  {dStr}
-                                </span>
-                              );
-                            }
-                            const [y, m, d] = dStr.split('-').map(Number);
-                            const currentYear = new Date().getFullYear();
-                            const dt = new Date(y, m - 1, d);
-                            const monthShort = dt.toLocaleDateString('en-US', { month: 'short' });
+                            const { monthShort, dayNum, yearSuffix } = formatDateParts(dStr);
                             return (
                               <span className="inline-flex items-baseline gap-1">
-                                <span className="text-base lg:text-lg font-extrabold text-gray-600 dark:text-slate-300">
+                                <span className="text-base lg:text-lg font-extrabold text-slate-600 dark:text-slate-300">
                                   {monthShort}
                                 </span>
-                                <span className="text-xl lg:text-2xl xl:text-[25px] font-black font-mono tabular-nums text-gray-900 dark:text-white">
-                                  {d}
+                                <span className="text-xl lg:text-2xl xl:text-[25px] font-black font-mono tabular-nums text-slate-900 dark:text-white">
+                                  {dayNum}
                                 </span>
-                                {y !== currentYear && (
-                                  <span className="text-sm lg:text-base font-bold text-gray-500 dark:text-slate-400">
-                                    , {y}
+                                {yearSuffix && (
+                                  <span className="text-sm lg:text-base font-bold text-slate-500 dark:text-slate-400">
+                                    {yearSuffix}
                                   </span>
                                 )}
                               </span>
@@ -1060,7 +1948,7 @@ export default function MyHoursScreen({
                           readOnly={!rowEditable}
                           title={
                             isLocked
-                              ? 'Fully approved records are locked — unapprove to edit.'
+                              ? lockReasonTitle
                               : !canEditOwnTime
                               ? 'Read-only: You do not have permission to edit your time.'
                               : 'Use arrow keys to navigate between cells'
@@ -1071,7 +1959,7 @@ export default function MyHoursScreen({
                           onChange={e =>
                             handleWorkFieldEdit(dStr, workRec, 'timeIn', e.target.value)
                           }
-                          className="time-input-mono w-full text-[19px] lg:text-[22px] xl:text-[24px] font-black font-mono tracking-tight tabular-nums text-gray-900 dark:text-white bg-white dark:bg-slate-900 border-none p-0 focus:ring-0 disabled:opacity-75"
+                          className="time-input-mono w-full text-[19px] lg:text-[22px] xl:text-[24px] font-black font-mono tracking-tight tabular-nums text-slate-900 dark:text-white bg-white dark:bg-slate-900 border-none p-0 focus:ring-2 focus:ring-indigo-500/40 rounded disabled:opacity-75"
                         />
                       </td>
 
@@ -1085,14 +1973,18 @@ export default function MyHoursScreen({
                           value={workRec?.lunchStart || ''}
                           disabled={!rowEditable}
                           readOnly={!rowEditable}
-                          title="Use arrow keys to navigate between cells"
+                          title={
+                            isLocked
+                              ? lockReasonTitle
+                              : 'Use arrow keys to navigate between cells'
+                          }
                           onKeyDownCapture={e =>
                             handleTimeCellKeyDown(e, rowIdx, 'lunchStart', periodDates.length)
                           }
                           onChange={e =>
                             handleWorkFieldEdit(dStr, workRec, 'lunchStart', e.target.value)
                           }
-                          className="time-input-mono w-full text-[15px] lg:text-[16px] xl:text-[17px] font-bold font-mono tracking-tight tabular-nums text-gray-900 dark:text-amber-100 bg-transparent border-none p-0 focus:ring-0 disabled:opacity-75"
+                          className="time-input-mono w-full text-[15px] lg:text-[16px] xl:text-[17px] font-bold font-mono tracking-tight tabular-nums text-slate-900 dark:text-amber-100 bg-transparent border-none p-0 focus:ring-2 focus:ring-amber-500/40 rounded disabled:opacity-75"
                         />
                       </td>
 
@@ -1106,14 +1998,18 @@ export default function MyHoursScreen({
                           value={workRec?.lunchEnd || ''}
                           disabled={!rowEditable}
                           readOnly={!rowEditable}
-                          title="Use arrow keys to navigate between cells"
+                          title={
+                            isLocked
+                              ? lockReasonTitle
+                              : 'Use arrow keys to navigate between cells'
+                          }
                           onKeyDownCapture={e =>
                             handleTimeCellKeyDown(e, rowIdx, 'lunchEnd', periodDates.length)
                           }
                           onChange={e =>
                             handleWorkFieldEdit(dStr, workRec, 'lunchEnd', e.target.value)
                           }
-                          className="time-input-mono w-full text-[15px] lg:text-[16px] xl:text-[17px] font-bold font-mono tracking-tight tabular-nums text-gray-900 dark:text-amber-100 bg-transparent border-none p-0 focus:ring-0 disabled:opacity-75"
+                          className="time-input-mono w-full text-[15px] lg:text-[16px] xl:text-[17px] font-bold font-mono tracking-tight tabular-nums text-slate-900 dark:text-amber-100 bg-transparent border-none p-0 focus:ring-2 focus:ring-amber-500/40 rounded disabled:opacity-75"
                         />
                       </td>
 
@@ -1131,14 +2027,18 @@ export default function MyHoursScreen({
                                 value={workRec?.timeOut || ''}
                                 disabled={!rowEditable}
                                 readOnly={!rowEditable}
-                                title="Use arrow keys to navigate between cells"
+                                title={
+                                  isLocked
+                                    ? lockReasonTitle
+                                    : 'Use arrow keys to navigate between cells'
+                                }
                                 onKeyDownCapture={e =>
                                   handleTimeCellKeyDown(e, rowIdx, 'timeOut', periodDates.length)
                                 }
                                 onChange={e =>
                                   handleWorkFieldEdit(dStr, workRec, 'timeOut', e.target.value)
                                 }
-                                className="time-input-mono w-full text-[19px] lg:text-[22px] xl:text-[24px] font-black font-mono tracking-tight tabular-nums text-gray-900 dark:text-white bg-white dark:bg-slate-900 border-none p-0 focus:ring-0 disabled:opacity-75"
+                                className="time-input-mono w-full text-[19px] lg:text-[22px] xl:text-[24px] font-black font-mono tracking-tight tabular-nums text-slate-900 dark:text-white bg-white dark:bg-slate-900 border-none p-0 focus:ring-2 focus:ring-indigo-500/40 rounded disabled:opacity-75"
                               />
                               {calcOut && (
                                 <span
@@ -1163,7 +2063,7 @@ export default function MyHoursScreen({
                             (evalWork?.lunchDeductedMins ?? 0) > 0;
                           return (
                             <div className="flex flex-col items-center justify-center gap-0.5">
-                              <span className="text-xl lg:text-2xl font-black font-mono tabular-nums text-gray-900 dark:text-white">
+                              <span className="text-xl lg:text-2xl font-black font-mono tabular-nums text-slate-900 dark:text-white">
                                 {workRec?.workingNow
                                   ? '—'
                                   : formatHours(totalDayHours, company.timeTotalsFormat)}
@@ -1171,7 +2071,7 @@ export default function MyHoursScreen({
                               {isAutoLunchApplied && (
                                 <span
                                   title="Worked > 6 consecutive hours without logging a lunch break: 30 minutes (0.50 hrs) unpaid lunch break automatically deducted."
-                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 text-[10px] font-extrabold leading-tight cursor-help"
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 text-[10px] font-extrabold leading-tight cursor-help print:hidden"
                                 >
                                   <Utensils className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
                                   <span>-30m Auto Lunch</span>
@@ -1180,10 +2080,10 @@ export default function MyHoursScreen({
                               {dayWarn && (
                                 <span
                                   title={dayWarn}
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 text-[10px] font-bold leading-tight print:hidden"
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 dark:text-amber-300 leading-tight print:hidden"
                                 >
                                   <AlertTriangle className="w-2.5 h-2.5 text-amber-600 shrink-0" />
-                                  <span>{dayWarn.includes('30 minutes') ? '< 30m break policy' : 'Check time'}</span>
+                                  <span>{dayWarn.includes('30 minutes') ? '< 30m break' : 'Check time'}</span>
                                 </span>
                               )}
                             </div>
@@ -1191,7 +2091,7 @@ export default function MyHoursScreen({
                         })()}
                       </td>
 
-                      {/* TOTAL PAY: DAILY GROSS PAY BASED ON DAILY HOURS & OPTIONAL HOURLY WAGE */}
+                      {/* TOTAL PAY */}
                       <td className="px-2 py-2 align-middle text-center bg-white dark:bg-slate-900">
                         {isAllowedBusinessPayUser && parsedHourlyWage > 0 ? (
                           <div
@@ -1202,7 +2102,7 @@ export default function MyHoursScreen({
                               className={`text-sm lg:text-base font-black font-mono tabular-nums ${
                                 totalDayHours > 0
                                   ? 'text-emerald-700 dark:text-emerald-300'
-                                  : 'text-gray-400 dark:text-slate-500'
+                                  : 'text-slate-400 dark:text-slate-500'
                               }`}
                             >
                               {company.currencySymbol}
@@ -1212,7 +2112,7 @@ export default function MyHoursScreen({
                               })}
                             </span>
                             {totalDayHours > 0 && (
-                              <span className="text-[10px] text-gray-400 dark:text-slate-500 font-mono leading-tight print:hidden">
+                              <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono leading-tight print:hidden">
                                 @{company.currencySymbol}
                                 {parsedHourlyWage.toFixed(2)}/h
                               </span>
@@ -1220,10 +2120,10 @@ export default function MyHoursScreen({
                           </div>
                         ) : (
                           <span
-                            className="text-xs font-semibold text-gray-400 dark:text-slate-600 font-mono"
+                            className="text-xs font-semibold text-slate-400 dark:text-slate-600 font-mono"
                             title={
                               isAllowedBusinessPayUser
-                                ? 'Set optional Hourly Wage in Settings to calculate daily Total Pay'
+                                ? 'Set optional Hourly Wage in Wage Settings to calculate daily Total Pay'
                                 : 'Hourly wage calculation requires an authorized Business Account'
                             }
                           >
@@ -1240,16 +2140,17 @@ export default function MyHoursScreen({
                             value={workRec?.comment || ''}
                             disabled={!rowEditable}
                             readOnly={!rowEditable}
+                            title={isLocked ? lockReasonTitle : undefined}
                             onChange={e =>
                               handleWorkFieldEdit(dStr, workRec, 'comment', e.target.value)
                             }
                             placeholder="e.g., Overtime"
                             aria-label={`Notes for ${dayName}, ${dStr}`}
                             aria-describedby={hasNote ? `myhours-note-tooltip-${rowIdx}` : undefined}
-                            className={`w-full text-xs lg:text-sm font-medium text-gray-900 dark:text-white bg-white dark:bg-slate-900 border rounded-lg py-1.5 focus:ring-2 focus:ring-indigo-500 disabled:opacity-75 transition-colors ${
+                            className={`w-full text-xs lg:text-sm font-medium text-slate-900 dark:text-white bg-white dark:bg-slate-900 border rounded-lg py-1.5 focus:ring-2 focus:ring-indigo-500 disabled:opacity-75 transition-colors print:border-none print:p-0 ${
                               hasNote
                                 ? 'pl-2.5 pr-7 border-indigo-300 dark:border-indigo-700/80 bg-indigo-50/15 dark:bg-indigo-950/20'
-                                : 'px-2.5 border-gray-200/80 dark:border-slate-700/80'
+                                : 'px-2.5 border-slate-200/80 dark:border-slate-700/80'
                             }`}
                           />
                           {hasNote && (
@@ -1265,7 +2166,7 @@ export default function MyHoursScreen({
                                 role="tooltip"
                                 className={`pointer-events-none absolute right-0 ${
                                   rowIdx === 0 ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
-                                } z-40 w-60 max-w-xs p-2.5 rounded-xl bg-gray-900 dark:bg-slate-800 text-white text-xs font-medium leading-relaxed shadow-xl border border-gray-700 dark:border-slate-600 opacity-0 invisible group-hover/note:opacity-100 group-hover/note:visible group-focus-within/note:opacity-100 group-focus-within/note:visible transition-all duration-150 whitespace-normal break-words print:hidden`}
+                                } z-40 w-60 max-w-xs p-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-medium leading-relaxed shadow-xl border border-slate-700 dark:border-slate-600 opacity-0 invisible group-hover/note:opacity-100 group-hover/note:visible group-focus-within/note:opacity-100 group-focus-within/note:visible transition-all duration-150 whitespace-normal break-words print:hidden`}
                               >
                                 <div className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wider text-indigo-300 mb-0.5">
                                   <FileText className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -1276,10 +2177,15 @@ export default function MyHoursScreen({
                             </>
                           )}
                         </div>
+                        {workRec?.employeeEditNote && (
+                          <div className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 print:hidden">
+                            Edit note: {workRec.employeeEditNote}
+                          </div>
+                        )}
                         {otherRecs.map(or => (
                           <div
                             key={or.id}
-                            className="text-xs font-medium text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5"
+                            className="text-xs font-medium text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5 flex-wrap"
                           >
                             {or.recordType === 'Absence' ? (
                               <span>
@@ -1293,8 +2199,8 @@ export default function MyHoursScreen({
                               </span>
                             )}
                             {or.requestStatus === 'Pending' && (
-                              <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">
-                                Pending
+                              <span className="text-[10px] font-bold text-amber-700 dark:text-amber-400">
+                                · Pending
                               </span>
                             )}
                           </div>
@@ -1307,12 +2213,12 @@ export default function MyHoursScreen({
             </table>
           </div>
 
-          {/* Signature Block & Totals Card (Same as Landing Page per G5) */}
-          <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-6 print:gap-4 pt-4 print:pt-2.5 border-t border-gray-200/80 dark:border-slate-800 items-start print:break-inside-avoid">
+          {/* Signature Block & Totals Card */}
+          <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-6 print:gap-4 pt-4 print:pt-2.5 border-t border-slate-200/80 dark:border-slate-800 items-start print:break-inside-avoid">
             <div className="space-y-3 print:space-y-1.5 min-w-0">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
-                  <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
                     Employee Signature
                   </label>
                   <div className="relative group/sig-help inline-flex items-center print:hidden">
@@ -1320,7 +2226,7 @@ export default function MyHoursScreen({
                       type="button"
                       aria-label="Draw signature help"
                       aria-describedby="myhours-signature-help-tooltip"
-                      className="text-gray-400 hover:text-indigo-600 dark:text-slate-500 dark:hover:text-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 rounded-full p-0.5 transition-colors"
+                      className="text-slate-400 hover:text-indigo-600 dark:text-slate-500 dark:hover:text-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 rounded-full p-0.5 transition-colors"
                     >
                       <HelpCircle className="w-3.5 h-3.5" />
                     </button>
@@ -1333,18 +2239,17 @@ export default function MyHoursScreen({
                       <p className="text-slate-200">
                         Use your <span className="font-semibold text-white">mouse or finger</span> to sign inside the canvas, or switch to <span className="font-semibold text-white">&apos;Type Name&apos;</span> mode if preferred.
                       </p>
-                      <div className="absolute top-full left-2 -mt-1 border-4 border-transparent border-t-slate-900 dark:border-t-slate-800" />
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-1 bg-gray-100 dark:bg-slate-800 p-1 rounded-xl print:hidden">
+                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl print:hidden">
                   <button
                     type="button"
                     onClick={() => setSignatureMode('draw')}
-                    className={`min-h-[34px] px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 ${
+                    className={`min-h-[36px] px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors ${
                       signatureMode === 'draw'
-                        ? 'bg-white dark:bg-slate-700 text-indigo-600 shadow-xs'
-                        : 'text-gray-600'
+                        ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-300 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     <PenTool className="w-3.5 h-3.5" />
@@ -1353,10 +2258,10 @@ export default function MyHoursScreen({
                   <button
                     type="button"
                     onClick={() => setSignatureMode('type')}
-                    className={`min-h-[34px] px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 ${
+                    className={`min-h-[36px] px-3 py-1 text-xs font-bold rounded-lg flex items-center gap-1.5 transition-colors ${
                       signatureMode === 'type'
-                        ? 'bg-white dark:bg-slate-700 text-indigo-600 shadow-xs'
-                        : 'text-gray-600'
+                        ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-300 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     <Type className="w-3.5 h-3.5" />
@@ -1367,18 +2272,24 @@ export default function MyHoursScreen({
 
               {signatureMode === 'draw' ? (
                 <div>
-                  <div className="relative border border-gray-300 dark:border-slate-700 rounded-2xl bg-white dark:bg-slate-800 overflow-hidden shadow-inner">
+                  <div className="relative border border-slate-300 dark:border-slate-700 rounded-2xl bg-white overflow-hidden">
                     <SignatureCanvas
                       ref={sigCanvas}
-                      penColor="#000000"
+                      penColor="#0f172a"
                       clearOnResize={false}
                       canvasProps={{
                         className: 'w-full h-36 sm:h-40 print:h-24 bg-white cursor-crosshair',
                       }}
                       onEnd={handleCanvasEnd}
                     />
-                    <span className="pointer-events-none select-none absolute bottom-2 right-3 text-[10px] text-gray-400 dark:text-slate-500 print:hidden">
-                      Sign with mouse or finger • or use &apos;Type Name&apos;
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none select-none absolute left-5 right-5 bottom-8 border-b border-dashed border-slate-300 flex items-end pb-1 print:hidden"
+                    >
+                      <span className="text-xs font-mono text-slate-300 leading-none">×</span>
+                    </div>
+                    <span className="pointer-events-none select-none absolute bottom-2 right-3.5 text-[10px] text-slate-400 print:hidden">
+                      Sign above line · or use &apos;Type Name&apos;
                     </span>
                   </div>
                   <div className="flex items-center justify-between mt-2 print:hidden">
@@ -1387,7 +2298,7 @@ export default function MyHoursScreen({
                         type="button"
                         onClick={handleUndo}
                         disabled={historyPointer < 0}
-                        className="min-h-[36px] px-3 py-1 text-xs font-semibold text-gray-700 bg-gray-100 rounded-lg disabled:opacity-40 flex items-center gap-1"
+                        className="min-h-[40px] px-3 py-1 text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg disabled:opacity-40 flex items-center gap-1 transition-colors"
                       >
                         <Undo2 className="w-3.5 h-3.5" />
                         <span>Undo</span>
@@ -1396,7 +2307,7 @@ export default function MyHoursScreen({
                         type="button"
                         onClick={handleRedo}
                         disabled={historyPointer >= canvasHistory.length - 1}
-                        className="min-h-[36px] px-3 py-1 text-xs font-semibold text-gray-700 bg-gray-100 rounded-lg disabled:opacity-40 flex items-center gap-1"
+                        className="min-h-[40px] px-3 py-1 text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg disabled:opacity-40 flex items-center gap-1 transition-colors"
                       >
                         <Redo2 className="w-3.5 h-3.5" />
                         <span>Redo</span>
@@ -1405,24 +2316,29 @@ export default function MyHoursScreen({
                     <button
                       type="button"
                       onClick={handleClearSignature}
-                      className="min-h-[36px] px-3 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-lg"
+                      className="min-h-[40px] px-3 py-1 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors"
                     >
                       Clear Signature
                     </button>
                   </div>
                 </div>
               ) : (
-                <div className="space-y-2 print:space-y-1.5">
+                <div className="space-y-2.5 print:space-y-1.5">
                   <input
                     type="text"
                     value={typedName}
                     onChange={e => setTypedName(e.target.value)}
-                    className="w-full min-h-[44px] px-4 py-2 text-base font-semibold bg-white border border-gray-300 rounded-2xl print:hidden"
+                    placeholder="Type your full name as signature"
+                    className="w-full min-h-[44px] px-4 py-2 text-base font-semibold bg-white dark:bg-slate-800 text-slate-900 dark:text-white border border-slate-300 dark:border-slate-700 rounded-2xl print:hidden"
                   />
                   {typedName && (
-                    <div className="p-4 print:p-2.5 border border-indigo-200 rounded-2xl bg-indigo-50/40">
-                      <div className="font-signature text-3xl print:text-2xl text-gray-900 italic">
+                    <div className="p-4 print:p-2.5 border border-indigo-200 dark:border-indigo-900/60 rounded-2xl bg-indigo-50/40 dark:bg-indigo-950/20">
+                      <div className="font-signature text-3xl print:text-2xl text-slate-900 dark:text-white italic">
                         {typedName}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1">
+                        <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>Digitally verified electronic signature</span>
                       </div>
                     </div>
                   )}
@@ -1430,7 +2346,7 @@ export default function MyHoursScreen({
               )}
 
               <div className="pt-2 print:pt-1 space-y-1.5">
-                <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400">
                   Signature Date
                 </label>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1440,17 +2356,17 @@ export default function MyHoursScreen({
                     onChange={e => setSigDate(e.target.value)}
                     aria-invalid={Boolean(signatureDateWarning)}
                     aria-describedby={signatureDateWarning ? 'myhours-signature-date-warning' : undefined}
-                    className={`min-h-[42px] print:min-h-0 px-3 py-1.5 print:p-1 text-sm print:text-xs font-semibold bg-white dark:bg-slate-800 text-gray-900 dark:text-white border rounded-xl transition-colors ${
+                    className={`min-h-[44px] print:min-h-0 px-3 py-1.5 print:p-1 text-sm print:text-xs font-semibold font-mono tabular-nums bg-white dark:bg-slate-800 text-slate-900 dark:text-white border rounded-xl transition-colors ${
                       signatureDateWarning
                         ? 'border-amber-400 dark:border-amber-500 ring-1 ring-amber-400/40'
-                        : 'border-gray-300 dark:border-slate-700'
+                        : 'border-slate-300 dark:border-slate-700'
                     }`}
                   />
                   {signatureDateWarning && (
                     <button
                       type="button"
                       onClick={() => setSigDate(todayISO)}
-                      className="min-h-[34px] px-2.5 py-1 text-xs font-bold text-amber-800 dark:text-amber-200 bg-amber-100 dark:bg-amber-950/70 hover:bg-amber-200 dark:hover:bg-amber-900/70 border border-amber-300 dark:border-amber-700 rounded-lg transition-colors print:hidden"
+                      className="min-h-[38px] px-2.5 py-1 text-xs font-bold text-amber-800 dark:text-amber-200 bg-amber-100 dark:bg-amber-950/70 hover:bg-amber-200 dark:hover:bg-amber-900/70 border border-amber-300 dark:border-amber-700 rounded-lg transition-colors print:hidden"
                     >
                       Reset to Today
                     </button>
@@ -1471,24 +2387,24 @@ export default function MyHoursScreen({
 
             {/* Total Period Hours Card */}
             <div
-              className={`bg-white dark:bg-slate-800 p-6 sm:p-8 print:p-3.5 rounded-2xl border min-w-0 overflow-hidden ${
+              className={`bg-white dark:bg-slate-800/90 p-6 sm:p-8 print:p-3.5 rounded-2xl border min-w-0 overflow-hidden ${
                 isOvertimeStatus
                   ? 'border-rose-300 dark:border-rose-700 ring-1 ring-rose-500/20'
-                  : 'border-gray-200 dark:border-slate-700'
+                  : 'border-slate-200 dark:border-slate-700'
               } space-y-4 print:space-y-2`}
             >
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-sm print:text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-slate-400">
+                <span className="text-xs sm:text-sm print:text-xs font-semibold text-slate-600 dark:text-slate-400">
                   Total Period Hours
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 text-xs">
                   {isOvertimeStatus && (
-                    <span className="inline-flex items-center gap-1 text-xs print:text-[10px] font-extrabold px-2.5 py-1 print:px-1.5 print:py-0.5 bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800 rounded-lg uppercase tracking-wide">
-                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-                      <span>Overtime (&gt;40 hrs)</span>
+                    <span className="inline-flex items-center gap-1 font-bold text-rose-600 dark:text-rose-400">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Overtime (&gt;40h)</span>
                     </span>
                   )}
-                  <span className="text-xs print:text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                  <span className="font-semibold text-indigo-600 dark:text-indigo-400">
                     {company.payPeriodType}
                   </span>
                 </div>
@@ -1498,49 +2414,51 @@ export default function MyHoursScreen({
                 className={`text-4xl sm:text-5xl print:text-2xl font-black font-mono tabular-nums tracking-tight ${
                   isOvertimeStatus
                     ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-gray-900 dark:text-white'
+                    : 'text-slate-900 dark:text-white'
                 }`}
               >
                 {formatHours(periodSummary.totalHours, company.timeTotalsFormat)}
                 <span
                   className={`text-lg sm:text-xl print:text-sm font-bold ml-2 ${
-                    isOvertimeStatus ? 'text-rose-500 dark:text-rose-400' : 'text-gray-400'
+                    isOvertimeStatus ? 'text-rose-500 dark:text-rose-400' : 'text-slate-400'
                   }`}
                 >
                   hrs
                 </span>
               </div>
 
-              <div className="text-xs print:text-[10px] text-gray-600 dark:text-slate-300 font-mono flex flex-wrap gap-3 print:gap-2 items-center">
-                <span>Reg: {formatHours(periodSummary.regHours, company.timeTotalsFormat)}</span>
-                <span>·</span>
-                <span
-                  className={
-                    isOvertimeStatus
-                      ? 'font-extrabold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 px-2 py-0.5 rounded border border-rose-200 dark:border-rose-800'
-                      : ''
-                  }
-                >
-                  OT (&gt;40h): {formatHours(overtimeDisplayHours, company.timeTotalsFormat)}
+              <div className="text-xs print:text-[10px] text-slate-600 dark:text-slate-300 font-mono tabular-nums flex flex-wrap gap-2.5 print:gap-2 items-center pt-2 border-t border-slate-100 dark:border-slate-700/70">
+                <span>Reg: <strong>{formatHours(periodSummary.regHours, company.timeTotalsFormat)}</strong></span>
+                <span aria-hidden="true">·</span>
+                <span className={overtimeDisplayHours > 0 ? 'font-bold text-rose-600 dark:text-rose-400' : ''}>
+                  OT: <strong>{formatHours(overtimeDisplayHours, company.timeTotalsFormat)}</strong>
                 </span>
-                <span>·</span>
+                {doubleTimeDisplayHours > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-bold text-rose-600 dark:text-rose-400">
+                      DT: <strong>{formatHours(doubleTimeDisplayHours, company.timeTotalsFormat)}</strong>
+                    </span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
                 <span>
-                  Absence: {formatHours(periodSummary.paidAbsenceHours + periodSummary.unpaidAbsenceHours, company.timeTotalsFormat)}
+                  Absence: <strong>{formatHours(periodSummary.paidAbsenceHours + periodSummary.unpaidAbsenceHours, company.timeTotalsFormat)}</strong>
                 </span>
-                <span>·</span>
-                <span>Paid: {formatHours(periodSummary.paidHours, company.timeTotalsFormat)}</span>
+                <span aria-hidden="true">·</span>
+                <span>Paid: <strong>{formatHours(periodSummary.paidHours, company.timeTotalsFormat)}</strong></span>
               </div>
 
               {isAllowedBusinessPayUser && (
-                <div className="pt-2.5 print:pt-1.5 border-t border-gray-100 dark:border-slate-700 space-y-2">
+                <div className="pt-3 print:pt-1.5 border-t border-slate-100 dark:border-slate-700/70 space-y-2">
                   {parsedHourlyWage > 0 ? (
-                    <div className="p-3.5 print:p-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 flex items-center justify-between gap-3">
+                    <div className="flex items-center justify-between gap-3">
                       <div>
-                        <div className="text-[11px] print:text-[9px] font-extrabold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+                        <div className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
                           <DollarSign className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                          <span>Gross Pay</span>
+                          <span>Estimated Gross Pay</span>
                         </div>
-                        <div className="text-[11px] print:text-[9px] font-medium text-emerald-700/90 dark:text-emerald-300/80 mt-0.5">
+                        <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
                           {formatHours(periodSummary.totalHours, company.timeTotalsFormat)} hrs ×{' '}
                           {company.currencySymbol}
                           {parsedHourlyWage.toFixed(2)}/hr
@@ -1557,15 +2475,15 @@ export default function MyHoursScreen({
                         <button
                           type="button"
                           onClick={() => setShowSettingsModal(true)}
-                          className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline print:hidden"
+                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline print:hidden"
                         >
-                          Edit wage in Settings
+                          Edit wage
                         </button>
                       </div>
                     </div>
                   ) : (
-                    <div className="flex items-center justify-between gap-2 text-xs print:text-[10px] font-semibold text-gray-700 dark:text-slate-300">
-                      <span>
+                    <div className="flex items-center justify-between gap-2 text-xs print:text-[10px] font-semibold text-slate-700 dark:text-slate-300">
+                      <span className="font-mono tabular-nums">
                         Account Rate: {company.currencySymbol}
                         {user.payRate.toFixed(2)} ({user.rateType})
                       </span>
@@ -1574,65 +2492,126 @@ export default function MyHoursScreen({
                         onClick={() => setShowSettingsModal(true)}
                         className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline print:hidden"
                       >
-                        + Set Hourly Wage in Settings
+                        Set Hourly Wage
                       </button>
                     </div>
                   )}
                 </div>
               )}
 
-              <p className="text-xs print:text-[10px] text-gray-500 dark:text-slate-400 leading-relaxed print:leading-snug break-words whitespace-normal max-w-full">
-                Total hours are automatically calculated based on
-                <br className="hidden print:inline" /> Time In, Time Out, and Lunch deduction.
+              <p className="text-xs print:text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed print:leading-snug">
+                Total hours are automatically calculated from Time In, Time Out, and Lunch break policies.
               </p>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Settings Modal (Optional Hourly Wage for Allowed Business Account Users) */}
+      {/* Mobile Sticky Bottom Action Bar (<= 15% Viewport Height Cap) */}
+      <div className="md:hidden print:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3.5 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] shadow-[0_-4px_20px_rgba(15,23,42,0.06)] flex items-center justify-between gap-2.5">
+        <div className="flex flex-col min-w-0">
+          <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+            Period Total
+          </span>
+          <span
+            className={`text-lg font-black font-mono tabular-nums leading-tight ${
+              isOvertimeStatus
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-indigo-600 dark:text-indigo-400'
+            }`}
+          >
+            {formatHours(periodSummary.totalHours, company.timeTotalsFormat)}{' '}
+            <span className="text-xs font-semibold text-slate-400">hrs</span>
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 justify-end">
+          <button
+            type="button"
+            onClick={handleExportPDF}
+            disabled={isGeneratingPDF}
+            aria-label="Export PDF"
+            className="min-h-[44px] min-w-[44px] px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-center gap-1.5 active:scale-95"
+          >
+            {isGeneratingPDF ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={handlePrint}
+            disabled={isGeneratingPDF}
+            aria-label="Print Timecard"
+            className="min-h-[44px] min-w-[44px] px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-center gap-1.5 active:scale-95"
+          >
+            <Printer className="w-4 h-4" />
+          </button>
+          {showEmployeeApprove ? (
+            <button
+              type="button"
+              onClick={handleApproveMyTimecard}
+              disabled={allApprovableEditLocked}
+              title={allApprovableEditLocked ? EDIT_LOCK_TOOLTIP : undefined}
+              className="min-h-[44px] px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl flex items-center gap-1.5 active:scale-95 whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>Approve</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onNavigate('/clock')}
+              className="min-h-[44px] px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl flex items-center gap-1.5 active:scale-95 whitespace-nowrap shrink-0"
+            >
+              <Clock className="w-4 h-4" />
+              <span>Punch Clock</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Settings Modal (Optional Hourly Wage) */}
       {showSettingsModal && isAllowedBusinessPayUser && (
         <div
-          className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/55 dark:bg-slate-950/80 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setShowSettingsModal(false)}
         >
           <div
-            className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 border border-gray-200 dark:border-slate-800 shadow-2xl space-y-4"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-emerald-100 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
                   <DollarSign className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-gray-900 dark:text-white">
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
                     Compensation &amp; Wage Settings
                   </h3>
-                  <p className="text-xs text-gray-500 dark:text-slate-400">
-                    Authorized for {user.fullName} ({company.name})
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Authorized for {user.fullName} · {company.name}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowSettingsModal(false)}
-                className="text-gray-400 hover:text-gray-600 dark:hover:text-slate-200"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close wage settings"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="p-4 rounded-xl bg-gray-50 dark:bg-slate-800/60 border border-gray-200 dark:border-slate-700 space-y-3">
+            <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
               <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-gray-700 dark:text-slate-200 mb-1">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
                   Hourly Wage ({company.currencySymbol}/hr) — Optional
                 </label>
-                <p className="text-xs text-gray-500 dark:text-slate-400 mb-2">
-                  Enter an hourly wage to calculate Gross Pay based on Total Period Hours in the summary section.
+                <p className="text-xs text-slate-500 dark:text-slate-400 mb-2.5">
+                  Enter an hourly wage to preview Gross Pay across your active pay period.
                 </p>
                 <div className="relative">
-                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-gray-500 dark:text-slate-400">
+                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-500 dark:text-slate-400">
                     {company.currencySymbol}
                   </span>
                   <input
@@ -1641,10 +2620,10 @@ export default function MyHoursScreen({
                     step="0.01"
                     value={optionalHourlyWage}
                     onChange={e => handleHourlyWageChange(e.target.value)}
-                    placeholder="e.g. 24.00 (optional)"
-                    className="w-full min-h-[44px] pl-8 pr-16 py-2 text-sm font-bold font-mono border border-gray-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
+                    placeholder="e.g. 24.00"
+                    className="w-full min-h-[44px] pl-8 pr-16 py-2 text-sm font-bold font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                   />
-                  <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-gray-400">
+                  <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-400">
                     / hr
                   </span>
                 </div>
@@ -1673,11 +2652,11 @@ export default function MyHoursScreen({
               </div>
 
               {parsedHourlyWage > 0 && (
-                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 flex items-center justify-between text-xs">
+                <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 flex items-center justify-between text-xs">
                   <span className="font-semibold text-emerald-800 dark:text-emerald-300">
                     Gross Pay Preview ({formatHours(periodSummary.totalHours, company.timeTotalsFormat)} hrs):
                   </span>
-                  <span className="font-black font-mono text-sm text-emerald-700 dark:text-emerald-300">
+                  <span className="font-black font-mono tabular-nums text-sm text-emerald-700 dark:text-emerald-300">
                     {company.currencySymbol}
                     {grossPayTotal.toLocaleString('en-US', {
                       minimumFractionDigits: 2,
@@ -1688,11 +2667,11 @@ export default function MyHoursScreen({
               )}
             </div>
 
-            <div className="flex justify-end pt-1">
+            <div className="flex justify-end pt-2">
               <button
                 type="button"
                 onClick={() => setShowSettingsModal(false)}
-                className="min-h-[40px] px-5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl"
+                className="min-h-[44px] px-5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors"
               >
                 Done
               </button>
@@ -1701,81 +2680,101 @@ export default function MyHoursScreen({
         </div>
       )}
 
-      {/* Add Entry Request Modal */}
+      {/* Add Entry Request Modal (Full Light + Dark Mode Support) */}
       {showEntryRequestModal && (
         <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/55 dark:bg-slate-950/80 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setShowEntryRequestModal(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-md w-full p-6 border border-gray-200 shadow-xl space-y-4"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-gray-900">Add Entry Request</h3>
-              <button onClick={() => setShowEntryRequestModal(false)} className="text-gray-400 hover:text-gray-600">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Request Time Entry
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Submitted entries are routed for manager review
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEntryRequestModal(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close entry request modal"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
             {reqError && (
-              <div className="p-2.5 bg-red-50 border border-red-200 text-xs text-red-700 rounded-lg">
+              <div className="p-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 rounded-xl">
                 {reqError}
               </div>
             )}
-            <form onSubmit={handleSubmitEntryRequest} className="space-y-3">
+            <form onSubmit={handleSubmitEntryRequest} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">Date</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Shift Date
+                </label>
                 <input
                   type="date"
                   required
                   value={reqDate}
                   onChange={e => setReqDate(e.target.value)}
-                  className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Time In</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Time In
+                  </label>
                   <input
                     type="time"
                     required
                     value={reqTimeIn}
                     onChange={e => setReqTimeIn(e.target.value)}
-                    className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg"
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Time Out</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Time Out
+                  </label>
                   <input
                     type="time"
                     required
                     value={reqTimeOut}
                     onChange={e => setReqTimeOut(e.target.value)}
-                    className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg"
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">Comment</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Reason / Comment
+                </label>
                 <input
                   type="text"
                   value={reqComment}
                   onChange={e => setReqComment(e.target.value)}
                   placeholder="Reason for entry request..."
-                  className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2.5 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowEntryRequestModal(false)}
-                  className="px-4 py-2 text-xs font-semibold text-gray-700 bg-gray-100 rounded-lg"
+                  className="min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg"
+                  className="min-h-[44px] px-5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors"
                 >
                   Submit Request
                 </button>
@@ -1785,88 +2784,145 @@ export default function MyHoursScreen({
         </div>
       )}
 
-      {/* Add Absence Request Modal */}
+      {/* Request Time Off / PTO Modal (Full Light + Dark Mode Support, Phase 2 Part D) */}
       {showAbsenceRequestModal && (
         <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          className="fixed inset-0 bg-black/55 dark:bg-slate-950/80 backdrop-blur-xs flex items-end sm:items-center justify-center z-50 p-0 sm:p-4"
           onClick={() => setShowAbsenceRequestModal(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-md w-full p-6 border border-gray-200 shadow-xl space-y-4"
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4"
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-gray-900">Add Absence Request</h3>
-              <button onClick={() => setShowAbsenceRequestModal(false)} className="text-gray-400 hover:text-gray-600">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Request Time Off / PTO
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Request PTO or unpaid leave ({company.allowRequestPtoMode || 'In All Conditions'})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAbsenceRequestModal(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close absence request modal"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
             {absError && (
-              <div className="p-2.5 bg-red-50 border border-red-200 text-xs text-red-700 rounded-lg">
+              <div className="p-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 rounded-xl">
                 {absError}
               </div>
             )}
-            <form onSubmit={handleSubmitAbsenceRequest} className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">Date</label>
-                <input
-                  type="date"
-                  required
-                  value={absDate}
-                  onChange={e => setAbsDate(e.target.value)}
-                  className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg"
-                />
-              </div>
+            <form onSubmit={handleSubmitAbsenceRequest} className="space-y-3.5">
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Absence Type
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Start Date
                   </label>
-                  <select
-                    value={absType}
-                    onChange={e => setAbsType(e.target.value as AbsenceType)}
-                    className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg bg-white"
-                  >
-                    {ABSENCE_TYPES.map(t => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
+                  <input
+                    type="date"
+                    required
+                    value={absDate}
+                    onChange={e => {
+                      const v = e.target.value;
+                      setAbsDate(v);
+                      if (absEndDate < v) setAbsEndDate(v);
+                    }}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
+                  />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Hours</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    End Date
+                  </label>
                   <input
-                    type="number"
-                    step="0.25"
+                    type="date"
                     required
-                    value={absHours}
-                    onChange={e => setAbsHours(e.target.value)}
-                    className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg"
+                    min={absDate}
+                    value={absEndDate}
+                    onChange={e => setAbsEndDate(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
               </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    PTO / Absence Type
+                  </label>
+                  <select
+                    value={absSelection}
+                    onChange={e => setAbsSelection(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {ptoTypes.map(pt => (
+                      <option key={pt.id} value={pt.id}>
+                        {pt.name} ({pt.paidDefault ? 'Paid' : 'Unpaid'})
+                      </option>
+                    ))}
+                    <option value={UNPAID_LEAVE_OPTION}>Unpaid Leave</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Hours / Day
+                  </label>
+                  <input
+                    type="number"
+                    step="0.25"
+                    min="0.25"
+                    required
+                    value={absHours}
+                    onChange={e => setAbsHours(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              {selectedPtoBalanceForModal && (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs flex items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-300 font-medium">
+                    Available {selectedPtoBalanceForModal.ptoTypeName} Balance:
+                  </span>
+                  <span
+                    className={`font-mono tabular-nums font-bold ${
+                      selectedPtoBalanceForModal.balance < 0
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {selectedPtoBalanceForModal.balance.toFixed(2)} hrs
+                  </span>
+                </div>
+              )}
+
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">Comment</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Comment
+                </label>
                 <input
                   type="text"
                   value={absComment}
                   onChange={e => setAbsComment(e.target.value)}
                   placeholder="Optional note..."
-                  className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-gray-300 rounded-lg"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2.5 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowAbsenceRequestModal(false)}
-                  className="px-4 py-2 text-xs font-semibold text-gray-700 bg-gray-100 rounded-lg"
+                  className="min-h-[44px] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg"
+                  className="min-h-[44px] px-5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors"
                 >
                   Submit Request
                 </button>
